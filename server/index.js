@@ -8,13 +8,19 @@ const MongoStoreModule = require("connect-mongo");
 const bcrypt = require("bcryptjs");
 const multer = require("multer");
 const { v2: cloudinary } = require("cloudinary");
-const { initDb, models } = require("./db");
+const { initDb, runOrderWrite, models } = require("./db");
 const orderLogic = require("./orderLogic");
 const {
   ADMIN_PERMISSIONS,
   ADMIN_PERMISSION_KEYS,
   isPermissionAllowedForRole,
-  normalizeAdminPermissions
+  normalizeAdminPermissions,
+  permissionsForRole,
+  hasAdminPermission,
+  requireAdmin,
+  requireOwner,
+  requireAdminPermission,
+  requireAnyAdminPermission
 } = require("./adminPermissions");
 const {
   sendOrderEmail,
@@ -30,7 +36,21 @@ const {
   hasSmtpConfig
 } = require("./mailer");
 
+const security = require("./security");
+security.validateEnvironment();
+if (security.production && !hasSmtpConfig()) {
+  throw new Error("Configure SMTP or Brevo for production account verification and password reset");
+}
 const app = express();
+app.disable("x-powered-by");
+for (const method of ["get", "post", "put", "patch", "delete"]) {
+  const register = app[method].bind(app);
+  app[method] = (route, ...handlers) => register(route, ...handlers.map((handler) =>
+    handler.constructor.name === "AsyncFunction"
+      ? (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next)
+      : handler
+  ));
+}
 const PORT = Number(process.env.PORT || 3000);
 const publicDir = path.join(__dirname, "..", "public");
 const reactDistDir = path.join(__dirname, "..", "client", "dist");
@@ -45,10 +65,12 @@ const ORDER_MANAGE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const CUSTOMER_TRACK_DELIVERED_MS = 48 * 60 * 60 * 1000;
 const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_MS || 1000 * 60 * 10);
 const SESSION_COOKIE_SAMESITE = String(process.env.SESSION_COOKIE_SAMESITE || "lax").toLowerCase();
-const CORS_ALLOWED_ORIGINS = String(process.env.CORS_ALLOWED_ORIGINS || "")
-  .split(",")
-  .map((origin) => origin.trim())
-  .filter(Boolean);
+if (!Number.isInteger(SESSION_IDLE_MS) || SESSION_IDLE_MS < 60000 || SESSION_IDLE_MS > 86400000) {
+  throw new Error("SESSION_IDLE_MS must be between 1 minute and 24 hours");
+}
+if (!["lax", "none"].includes(SESSION_COOKIE_SAMESITE) || (SESSION_COOKIE_SAMESITE === "none" && !security.production)) {
+  throw new Error("SESSION_COOKIE_SAMESITE must be lax, or none in HTTPS production");
+}
 const MongoStore = MongoStoreModule && MongoStoreModule.default ? MongoStoreModule.default : MongoStoreModule;
 
 const hasCloudinaryConfig = Boolean(
@@ -59,7 +81,7 @@ const hasCloudinaryConfig = Boolean(
 
 // Render/other PaaS terminate HTTPS at a reverse proxy.
 // Trust first proxy so secure session cookies are set correctly in production.
-app.set("trust proxy", 1);
+app.set("trust proxy", process.env.TRUST_PROXY_HOPS === "1" ? 1 : false);
 
 if (hasCloudinaryConfig) {
   cloudinary.config({
@@ -70,25 +92,32 @@ if (hasCloudinaryConfig) {
   });
 }
 
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.setHeader("Vary", "Origin");
-  }
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-  if (req.method === "OPTIONS") return res.sendStatus(204);
-  return next();
+app.use(security.headers);
+app.use("/api", security.browserPolicy, security.rateLimit({ max: 300, windowMs: 60000 }));
+const authLimit = security.rateLimit({ max: 30, windowMs: 15 * 60000 });
+const mailLimit = security.rateLimit({ max: 8, windowMs: 15 * 60000 });
+app.use(["/api/auth", "/api/admin/login"], (req, res, next) =>
+  req.method === "POST" ? authLimit(req, res, next) : next()
+);
+app.use(["/api/auth/signup", "/api/auth/resend-verification", "/api/auth/forgot-password"], mailLimit);
+app.use("/api/freshness/check", security.rateLimit({ max: 8, windowMs: 60000 }));
+const parseApiJson = express.json({ limit: "128kb" });
+app.use("/api", (req, res, next) =>
+  req.path.toLowerCase().replace(/\/$/, "") === "/freshness/check" ? next() : parseApiJson(req, res, next)
+);
+const accountAuthLimit = security.rateLimit({
+  max: 12,
+  windowMs: 15 * 60000,
+  key: (req) => normalizeEmail(req.body?.email) || null
 });
-
-app.use(express.json({ limit: "8mb" }));
+app.use(["/api/auth/login", "/api/auth/verify-email", "/api/admin/login"], accountAuthLimit);
 app.use(
   session({
-    secret: process.env.SESSION_SECRET || "myfarms_dev_secret",
+    name: security.production ? "__Host-myfarms" : "myfarms.sid",
+    secret: security.sessionSecret,
     store: MongoStore.create({
       mongoUrl: process.env.MONGO_URI || "mongodb://127.0.0.1:27017/myfarms",
+      mongoOptions: security.mongoOptions,
       collectionName: "sessions",
       ttl: 60 * 60 * 24
     }),
@@ -98,30 +127,86 @@ app.use(
     cookie: {
       httpOnly: true,
       sameSite: SESSION_COOKIE_SAMESITE === "none" ? "none" : "lax",
-      secure: String(process.env.NODE_ENV || "").toLowerCase() === "production",
+      secure: security.production,
       maxAge: SESSION_IDLE_MS
     }
   })
 );
 
 app.use((req, _res, next) => {
-  if (!req.session) return next();
+  if (!req.session || (!req.session.user && !req.session.admin)) return next();
   const now = Date.now();
   const lastActivityAt = Number(req.session.lastActivityAt || now);
   const isAuthed = Boolean(req.session.user || req.session.admin);
 
-  if (isAuthed && now - lastActivityAt > SESSION_IDLE_MS) {
+  if (isAuthed && (now - lastActivityAt > SESSION_IDLE_MS || now - (req.session.signedInAt || lastActivityAt) > 12 * 60 * 60 * 1000)) {
     req.session.user = null;
     req.session.admin = null;
   }
 
   req.session.lastActivityAt = now;
+  req.session.signedInAt ||= now;
   next();
 });
 
+app.use("/api", (req, _res, next) => {
+  async function refreshAccess() {
+    const { user, admin } = req.session;
+    if (user) {
+      const current = await models.User.findById(user.id).select("sessionVersion").lean();
+      if (!current || (current.sessionVersion || 0) !== (user.sessionVersion || 0)) req.session.user = null;
+    }
+    if (admin && !admin.isOwner) {
+      const current = await models.AdministrativeEmployee.findById(admin.id)
+        .select("name email role active permissions sessionVersion").lean();
+      if (!current || current.active === false || (current.sessionVersion || 0) !== (admin.sessionVersion || 0)) {
+        req.session.admin = null;
+      } else {
+        Object.assign(admin, {
+          name: current.name, email: current.email, role: current.role,
+          permissions: permissionsForRole(current.permissions, current.role)
+        });
+      }
+    }
+  }
+  refreshAccess().then(() => next(), next);
+});
+
+const adminPath = process.env.ADMIN_PAGE_PATH || "/admin.html";
+if (!/^\/[a-z0-9][a-z0-9_-]*\.html$/i.test(adminPath) ||
+    (adminPath !== "/admin.html" && fs.existsSync(path.join(publicDir, adminPath.slice(1))))) {
+  throw new Error("ADMIN_PAGE_PATH must be an unused top-level .html path");
+}
+app.get(adminPath, (_req, res) => {
+  res.set({ "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" });
+  res.sendFile(path.join(publicDir, "admin.html"), { cacheControl: false });
+});
+app.use("/admin.html", (_req, res) => res.sendStatus(404));
+app.use("/admin.js", (_req, res, next) => {
+  res.set({ "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" });
+  next();
+});
+app.use("/reset-password.html", (_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 app.use(express.static(publicDir, { index: false }));
 app.use(express.static(reactDistDir));
-app.use("/resources", express.static(resourceDir));
+app.use("/resources", (req, res, next) => {
+  let pathname;
+  try { pathname = decodeURIComponent(req.path); } catch { return res.sendStatus(404); }
+  const name = path.basename(pathname);
+  if (pathname !== `/${name}` || !ALLOWED_IMAGE_EXTENSIONS.has(path.extname(name).toLowerCase())) {
+    return res.sendStatus(404);
+  }
+  // Older uploads shared the public resources directory. Only currently catalogued
+  // product uploads and bundled images belong on this mount.
+  if (!/-\d{13,}\.[^.]+$/.test(name)) return next();
+  models.Product.exists({ imagePath: name }).then((isProduct) => {
+    if (isProduct) return next();
+    res.sendStatus(404);
+  }, next);
+}, express.static(resourceDir));
 
 app.get(["/myfarmslogo.png", "/groundnutoil.jpg", "/bulldriven.png"], (req, res) => {
   res.redirect(301, `/assets/images${req.path}`);
@@ -142,7 +227,6 @@ function isRemoteUrl(value) {
 }
 
 async function uploadBufferToCloudinary(file, folder = "myfarms") {
-  const ext = path.extname(file.originalname || "").toLowerCase() || ".jpg";
   const publicId = `${toSafeBaseName(file.originalname, "upload")}-${Date.now()}`;
   const dataUri = `data:${file.mimetype || "image/jpeg"};base64,${file.buffer.toString("base64")}`;
 
@@ -159,9 +243,15 @@ async function uploadBufferToCloudinary(file, folder = "myfarms") {
 async function persistUpload(file, { folder = "myfarms", localPrefix = "upload" } = {}) {
   if (!file) return null;
 
-  if (hasCloudinaryConfig) {
-    return uploadBufferToCloudinary(file, folder);
+  if (folder === "myfarms/complaints" || folder === "myfarms/employees") {
+    const image = await models.PrivateImage.create({
+      data: file.buffer,
+      contentType: file.mimetype,
+      expiresAt: folder === "myfarms/complaints" ? new Date(Date.now() + COMPLAINT_RETENTION_DAYS * 86400000) : undefined
+    });
+    return `private:${image.id}`;
   }
+  if (hasCloudinaryConfig) return uploadBufferToCloudinary(file, folder);
 
   const ext = path.extname(file.originalname || "").toLowerCase();
   const localName = `${toSafeBaseName(file.originalname, localPrefix)}-${Date.now()}${ext}`;
@@ -173,7 +263,7 @@ async function persistUpload(file, { folder = "myfarms", localPrefix = "upload" 
 function createImageUpload() {
   return multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 5 * 1024 * 1024 },
+    limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 24, parts: 26, fieldSize: 32 * 1024 },
     fileFilter: (_req, file, cb) => {
       const ext = path.extname(file.originalname || "").toLowerCase();
       if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
@@ -184,8 +274,52 @@ function createImageUpload() {
   });
 }
 
-const uploadImage = createImageUpload();
-const uploadComplaintImage = createImageUpload();
+function imageContentType(buffer) {
+  if (buffer.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "image/png";
+  if (buffer.subarray(0, 3).toString("hex") === "ffd8ff") return "image/jpeg";
+  if (buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+function verifiedImageUpload() {
+  const uploader = createImageUpload();
+  return {
+    single(field) {
+      const parse = uploader.single(field);
+      return (req, res, done) => parse(req, res, (err) => {
+        if (err || !req.file) return done(err);
+        const type = imageContentType(req.file.buffer);
+        const ext = path.extname(req.file.originalname).toLowerCase();
+        const expected = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : `image/${ext.slice(1)}`;
+        if (type !== expected) return done(new Error("Image content does not match its file extension"));
+        req.file.mimetype = type;
+        done();
+      });
+    }
+  };
+}
+
+const uploadImage = verifiedImageUpload();
+
+async function sendPrivateImage(res, storedPath) {
+  if (!storedPath) return res.sendStatus(404);
+  const privateId = /^private:([a-f0-9]{24})$/.exec(storedPath);
+  if (privateId) {
+    const image = await models.PrivateImage.findById(privateId[1]);
+    if (!image || (image.expiresAt && image.expiresAt <= new Date())) return res.sendStatus(404);
+    return res.type(image.contentType).send(image.data);
+  }
+  if (isRemoteUrl(storedPath)) {
+    const url = new URL(storedPath);
+    if (url.origin !== "https://res.cloudinary.com") return res.sendStatus(404);
+    return res.redirect(url.href);
+  }
+  const name = path.basename(storedPath);
+  if (name !== storedPath || !ALLOWED_IMAGE_EXTENSIONS.has(path.extname(name).toLowerCase())) {
+    return res.sendStatus(404);
+  }
+  return res.sendFile(name, { root: resourceDir, cacheControl: false });
+}
 
 function requireAuth(req, res, next) {
   if (!req.session.user) {
@@ -194,49 +328,12 @@ function requireAuth(req, res, next) {
   next();
 }
 
-function requireAdmin(req, res, next) {
-  if (!req.session.admin) {
-    return res.status(401).json({ error: "Admin authentication required" });
-  }
-  next();
-}
-
-function hasAdminPermission(admin, permission) {
-  if (!permission) return true;
-  if (admin?.isOwner) return true;
-  return Array.isArray(admin?.permissions) && admin.permissions.includes(permission);
-}
-
-function requireAdminPermission(permission) {
-  return (req, res, next) => {
-    if (!req.session.admin) {
-      return res.status(401).json({ error: "Admin authentication required" });
-    }
-    if (!hasAdminPermission(req.session.admin, permission)) {
-      return res.status(403).json({ error: "You do not have access to this admin feature" });
-    }
-    next();
-  };
-}
-
-function requireAnyAdminPermission(permissions) {
-  return (req, res, next) => {
-    if (!req.session.admin) {
-      return res.status(401).json({ error: "Admin authentication required" });
-    }
-    if (req.session.admin?.isOwner || permissions.some((permission) => hasAdminPermission(req.session.admin, permission))) {
-      return next();
-    }
-    return res.status(403).json({ error: "You do not have access to this admin feature" });
-  };
-}
-
 function runInBackground(task, label) {
   setImmediate(async () => {
     try {
       await task();
     } catch (err) {
-      console.error(`${label}:`, err && err.message ? err.message : err);
+      console.error(label, err?.name || "Error");
     }
   });
 }
@@ -258,7 +355,7 @@ async function withTimeout(promise, timeoutMs, label) {
 }
 
 function normalizeEmail(email) {
-  return String(email || "").trim().toLowerCase();
+  return typeof email === "string" && email.length <= 254 ? email.trim().toLowerCase() : "";
 }
 
 function isValidEmail(email) {
@@ -282,8 +379,8 @@ function createEmailVerificationCode() {
   return String(crypto.randomInt(100000, 1000000));
 }
 
-function hashVerificationCode(code) {
-  return crypto.createHash("sha256").update(String(code || "")).digest("hex");
+function hashVerificationCode(email, code) {
+  return crypto.createHmac("sha256", security.sessionSecret).update(`${email}:${code}`).digest("hex");
 }
 
 function isUserEmailVerified(user) {
@@ -292,6 +389,7 @@ function isUserEmailVerified(user) {
 
 function getSessionUser(user) {
   return {
+    sessionVersion: user.sessionVersion || 0,
     id: String(user._id),
     name: user.name,
     email: user.email,
@@ -301,25 +399,13 @@ function getSessionUser(user) {
   };
 }
 
-function calculateEarnedCoins(amount) {
-  return orderLogic.calculateEarnedCoins(amount);
-}
-
-function calculateWalletDiscountFromCoins(coins) {
-  return orderLogic.calculateWalletDiscountFromCoins(coins);
-}
-
 async function issueEmailVerificationForUser(user) {
   const verificationCode = createEmailVerificationCode();
   user.isEmailVerified = false;
-  user.emailVerificationCodeHash = hashVerificationCode(verificationCode);
+  user.emailVerificationCodeHash = hashVerificationCode(user.email, verificationCode);
   user.emailVerificationExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
   await user.save();
   return verificationCode;
-}
-
-function isValidContactNumber(contactNumber) {
-  return orderLogic.isValidContactNumber(contactNumber);
 }
 
 function isValidMobileNumber(mobileNumber) {
@@ -336,7 +422,7 @@ function normalizeAadhaarNumber(aadhaarNumber) {
 }
 
 function hashAadhaarNumber(aadhaarNumber) {
-  const secret = process.env.SESSION_SECRET || "myfarms_dev_secret";
+  const secret = security.sessionSecret;
   return crypto.createHash("sha256").update(`${secret}:${normalizeAadhaarNumber(aadhaarNumber)}`).digest("hex");
 }
 
@@ -348,7 +434,7 @@ function serializeAdministrativeEmployee(employee) {
     phoneNumber: employee.phoneNumber,
     dateOfBirth: employee.dateOfBirth ? employee.dateOfBirth.toISOString().slice(0, 10) : "",
     role: employee.role,
-    employeePhotoPath: employee.employeePhotoPath || null,
+    employeePhotoPath: employee.employeePhotoPath ? `/api/admin/employees/${employee._id}/photo` : null,
     aadhaarLast4: employee.aadhaarLast4,
     permissions: normalizeAdminPermissions(employee.permissions || []),
     active: employee.active !== false,
@@ -370,7 +456,7 @@ function serializeDeliveryEmployee(employee) {
     email: employee.email,
     phoneNumber: employee.phoneNumber,
     role: employee.role,
-    employeePhotoPath: employee.employeePhotoPath || null,
+    employeePhotoPath: employee.employeePhotoPath ? `/api/admin/employees/${employee._id}/photo` : null,
     active: employee.active !== false
   };
 }
@@ -448,7 +534,8 @@ function getRoboflowModelIds(value) {
 
 function normalizeRoboflowApiBaseUrl(value) {
   const raw = String(value || "").trim().replace(/\/+$/, "");
-  return raw || "https://serverless.roboflow.com";
+  const permitted = ["https://serverless.roboflow.com", "https://detect.roboflow.com", "https://classify.roboflow.com"];
+  return permitted.includes(raw) ? raw : permitted[0];
 }
 
 function getRoboflowFallbackBaseUrls(apiBaseUrl) {
@@ -737,7 +824,7 @@ async function decrementSavedOrderStock(items) {
 }
 
 async function resolveOrderItemsForUpdate(items) {
-  if (!Array.isArray(items) || !items.length) {
+  if (!Array.isArray(items) || !items.length || items.length > 100) {
     throw createBadRequestError("Order must have at least one item");
   }
 
@@ -745,6 +832,9 @@ async function resolveOrderItemsForUpdate(items) {
   let subtotalAmount = 0;
 
   for (const rawItem of items) {
+    if (!rawItem || typeof rawItem.productId !== "string" || !/^[a-f0-9]{24}$/i.test(rawItem.productId)) {
+      throw createBadRequestError("Invalid product identifier");
+    }
     const product = await models.Product.findById(rawItem.productId).lean();
     const resolvedItem = orderLogic.resolveOrderItem(rawItem, product);
     subtotalAmount += resolvedItem.subtotal;
@@ -756,22 +846,32 @@ async function resolveOrderItemsForUpdate(items) {
 
 async function applyOrderStockDecrement(items) {
   for (const item of items) {
-    const stockUpdate = orderLogic.buildStockUpdate(item);
-    await models.Product.updateOne(stockUpdate.filter, stockUpdate.update);
+    const { filter, update } = orderLogic.buildStockUpdate(item);
+    if (security.production) {
+      if (item.variantId) {
+        delete filter["variants._id"];
+        filter.variants = { $elemMatch: { _id: item.variantId, stock: { $gte: item.quantity } } };
+      } else {
+        filter.stock = { $gte: item.quantity };
+      }
+      filter.forceOutOfStock = { $ne: true };
+    }
+    const result = await models.Product.updateOne(filter, update);
+    if (security.production && !result.modifiedCount) {
+      throw createBadRequestError("Stock changed. Refresh your cart and try again.");
+    }
   }
 }
 
 async function callRoboflowModel({ apiBaseUrl, modelId, apiKey, image }) {
   const endpoint = `${apiBaseUrl}/${modelId}?api_key=${encodeURIComponent(apiKey)}`;
-  const response = await withTimeout(
-    fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: getBase64ImagePayload(image)
-    }),
-    15000,
-    "Roboflow freshness check"
-  );
+  const response = await fetch(endpoint, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(4000),
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: getBase64ImagePayload(image)
+  });
   const data = await response.json().catch(() => ({}));
   return { response, data, endpoint };
 }
@@ -783,13 +883,14 @@ app.get("/api/health", (_req, res) => {
 app.get("/api/resources/images", (_req, res) => {
   const files = fs
     .readdirSync(resourceDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && ALLOWED_IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
+    .filter((entry) => entry.isFile() && !/-\d{13,}\.[^.]+$/.test(entry.name) && ALLOWED_IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
     .map((entry) => entry.name);
 
   res.json({ files });
 });
 
 app.get("/api/freshness/config", (_req, res) => {
+  if (security.production) return res.sendStatus(404);
   const apiKey = String(process.env.ROBOFLOW_API_KEY || "").trim();
   const configuredModelIds = getRoboflowModelIds(process.env.ROBOFLOW_FRESHNESS_MODEL);
   const apiBaseUrl = normalizeRoboflowApiBaseUrl(process.env.ROBOFLOW_API_URL);
@@ -803,7 +904,7 @@ app.get("/api/freshness/config", (_req, res) => {
   });
 });
 
-app.post("/api/freshness/check", async (req, res) => {
+app.post("/api/freshness/check", requireAuth, express.json({ limit: "8mb" }), async (req, res) => {
   try {
     const apiKey = String(process.env.ROBOFLOW_API_KEY || "").trim();
     const modelIds = getRoboflowModelIds(process.env.ROBOFLOW_FRESHNESS_MODEL || "fruits-fresh-and-rotten-rkl2w/1");
@@ -816,7 +917,7 @@ app.post("/api/freshness/check", async (req, res) => {
     if (!modelIds.length || modelIds.some((modelId) => !/^[a-z0-9][a-z0-9-_/]*\/\d+$/i.test(modelId))) {
       return res.status(503).json({ error: "Freshness model id is invalid" });
     }
-    if (!image || !image.startsWith("data:image/")) {
+    if (!/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(image)) {
       return res.status(400).json({ error: "Image data is required" });
     }
 
@@ -827,10 +928,12 @@ app.post("/api/freshness/check", async (req, res) => {
     let bestFreshnessResult = null;
     let bestRawModel = null;
     let bestQuality = 0;
-    const failures = [];
+    const deadline = Date.now() + 12000;
     for (const modelId of modelIds) {
       for (const baseUrl of getRoboflowFallbackBaseUrls(apiBaseUrl)) {
-        const result = await callRoboflowModel({ apiBaseUrl: baseUrl, modelId, apiKey, image });
+        if (Date.now() >= deadline) break;
+        const result = await callRoboflowModel({ apiBaseUrl: baseUrl, modelId, apiKey, image }).catch(() => null);
+        if (!result) continue;
         response = result.response;
         data = result.data;
         endpoint = result.endpoint;
@@ -850,41 +953,14 @@ app.post("/api/freshness/check", async (req, res) => {
             successfulModelId = modelId;
             break;
           }
-          failures.push({
-            modelId,
-            status: response.status,
-            endpoint: endpoint.replace(apiKey, "***"),
-            error: "Model returned no usable fresh/rotten prediction"
-          });
-          continue;
         }
-        failures.push({
-          modelId,
-          status: response.status,
-          endpoint: endpoint.replace(apiKey, "***"),
-          error: data?.error || data?.message || response.statusText
-        });
       }
       if (successfulModelId) break;
     }
 
     if (!response?.ok && !bestFreshnessResult) {
-      console.error("Roboflow freshness error:", {
-        modelIds,
-        failures
-      });
-      return res.status(502).json({
-        error: "Freshness model request failed",
-        details: {
-          triedModelIds: modelIds,
-          failures: failures.slice(-6).map((failure) => ({
-            modelId: failure.modelId,
-            status: failure.status,
-            endpointHost: failure.endpoint.replace(/^https?:\/\/([^/]+).*/, "$1"),
-            error: failure.error
-          }))
-        }
-      });
+      console.error("Roboflow freshness request failed");
+      return res.status(502).json({ error: "Freshness model request failed" });
     }
 
     res.json({
@@ -896,7 +972,7 @@ app.post("/api/freshness/check", async (req, res) => {
       }
     });
   } catch (err) {
-    console.error("Freshness check failed:", err && err.message ? err.message : err);
+    console.error("Freshness check failed", err.name);
     res.status(500).json({ error: "Unable to check freshness right now" });
   }
 });
@@ -911,6 +987,9 @@ app.post("/api/auth/signup", async (req, res) => {
     if (!name || !email || !password) {
       return res.status(400).json({ error: "Name, email, and password are required" });
     }
+    if (!security.passwordAllowed(password) || name.length > 120) {
+      return res.status(400).json({ error: "Use a name up to 120 characters and a password of at least 12 characters and at most 72 bytes" });
+    }
     if (!termsAccepted) {
       return res.status(400).json({ error: "Please accept My Farms Terms and Conditions" });
     }
@@ -920,7 +999,7 @@ app.post("/api/auth/signup", async (req, res) => {
 
     const exists = await models.User.findOne({ email }).lean();
     if (exists) {
-      if (!isUserEmailVerified(exists)) {
+      if (!isUserEmailVerified(exists) && await bcrypt.compare(password, exists.passwordHash)) {
         return res.status(409).json({
           error: "This email is pending verification. Please verify it to activate your account.",
           requiresEmailVerification: true,
@@ -930,7 +1009,7 @@ app.post("/api/auth/signup", async (req, res) => {
       return res.status(409).json({ error: "Email is already registered" });
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
+    const passwordHash = await bcrypt.hash(password, 12);
     const user = await models.User.create({
       name,
       email,
@@ -964,14 +1043,14 @@ app.post("/api/auth/signup", async (req, res) => {
       email: user.email,
       message: "We sent a 6-digit verification code to your email. Enter it to activate your account."
     };
-    if (!hasSmtpConfig()) {
+    if (security.development && !hasSmtpConfig()) {
       response.devVerificationCode = verificationCode;
       response.message = "SMTP is not configured. Use the development verification code to activate the account.";
     }
 
     res.status(201).json(response);
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     res.status(500).json({ error: "Signup failed" });
   }
 });
@@ -991,24 +1070,28 @@ app.post("/api/auth/verify-email", async (req, res) => {
     }
 
     if (isUserEmailVerified(user)) {
-      req.session.user = getSessionUser(user);
-      return res.json({ user: req.session.user, alreadyVerified: true });
+      return res.status(400).json({ error: "Verification code is invalid or expired" });
     }
 
     const expectedHash = String(user.emailVerificationCodeHash || "");
-    const isCodeValid = expectedHash && hashVerificationCode(code) === expectedHash;
+    const isCodeValid = expectedHash && /^[a-f0-9]{64}$/.test(expectedHash) && crypto.timingSafeEqual(
+      Buffer.from(hashVerificationCode(user.email, code), "hex"), Buffer.from(expectedHash, "hex")
+    );
     const isCodeFresh = user.emailVerificationExpiresAt && user.emailVerificationExpiresAt > new Date();
 
     if (!isCodeValid || !isCodeFresh) {
       return res.status(400).json({ error: "Verification code is invalid or expired" });
     }
 
-    user.isEmailVerified = true;
-    user.emailVerificationCodeHash = null;
-    user.emailVerificationExpiresAt = null;
-    await user.save();
+    const consumed = await models.User.updateOne({
+      _id: user._id,
+      isEmailVerified: false,
+      emailVerificationCodeHash: expectedHash,
+      emailVerificationExpiresAt: { $gt: new Date() }
+    }, { $set: { isEmailVerified: true, emailVerificationCodeHash: null, emailVerificationExpiresAt: null } });
+    if (!consumed.modifiedCount) return res.status(400).json({ error: "Verification code is invalid or expired" });
 
-    req.session.user = getSessionUser(user);
+    await security.regenerateSession(req, "user", getSessionUser(user));
 
     runInBackground(
       () => withTimeout(sendWelcomeEmail({ toEmail: user.email, customerName: user.name }), 15000, "Welcome email"),
@@ -1021,7 +1104,7 @@ app.post("/api/auth/verify-email", async (req, res) => {
       message: "Email verified successfully"
     });
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     return res.status(500).json({ error: "Could not verify email" });
   }
 });
@@ -1037,9 +1120,8 @@ app.post("/api/auth/resend-verification", async (req, res) => {
     }
 
     const user = await models.User.findOne({ email });
-    if (!user) {
-      return res.status(404).json({ error: "No account found with this email" });
-    }
+    const accepted = { ok: true, message: "If this email is registered, we will send a reset link." };
+    if (!user) return res.json(accepted);
     if (isUserEmailVerified(user)) {
       return res.status(400).json({ error: "This account is already verified" });
     }
@@ -1063,14 +1145,14 @@ app.post("/api/auth/resend-verification", async (req, res) => {
       ok: true,
       message: "A fresh verification code has been sent to your email."
     };
-    if (!hasSmtpConfig()) {
+    if (security.development && !hasSmtpConfig()) {
       response.devVerificationCode = verificationCode;
       response.message = "SMTP is not configured. Use the development verification code to activate the account.";
     }
 
     return res.json(response);
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     return res.status(500).json({ error: "Could not resend verification code" });
   }
 });
@@ -1080,7 +1162,7 @@ app.post("/api/auth/login", async (req, res) => {
     const email = normalizeEmail(req.body.email);
     const password = String(req.body.password || "");
 
-    if (!email || !password) {
+    if (!email || !password || Buffer.byteLength(password) > 72) {
       return res.status(400).json({ error: "Email and password are required" });
     }
 
@@ -1102,10 +1184,10 @@ app.post("/api/auth/login", async (req, res) => {
       });
     }
 
-    req.session.user = getSessionUser(user);
+    await security.regenerateSession(req, "user", getSessionUser(user));
     res.json({ user: req.session.user });
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     res.status(500).json({ error: "Login failed" });
   }
 });
@@ -1121,9 +1203,8 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     }
 
     const user = await models.User.findOne({ email });
-    if (!user) {
-      return res.status(404).json({ error: "No account found with this email" });
-    }
+    const accepted = { ok: true, message: "If this email is registered, we will send a reset link." };
+    if (!user) return res.json(accepted);
 
     const token = crypto.randomBytes(32).toString("hex");
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
@@ -1135,13 +1216,9 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     const base = process.env.APP_BASE_URL || `http://localhost:${PORT}`;
     const resetLink = `${base}/reset-password.html?token=${token}`;
 
-    await sendPasswordResetEmail({
-      toEmail: email,
-      resetLink,
-      tokenForDev: token
-    });
+    runInBackground(() => sendPasswordResetEmail({ toEmail: email, resetLink }), "Password reset email failed");
 
-    if (!hasSmtpConfig()) {
+    if (security.development && !hasSmtpConfig()) {
       return res.json({
         ok: true,
         message: "SMTP not configured. Using development token flow.",
@@ -1151,14 +1228,9 @@ app.post("/api/auth/forgot-password", async (req, res) => {
       });
     }
 
-    return res.json({
-      ok: true,
-      message: "Reset link sent to your email.",
-      redirectTo: "/reset-password.html",
-      email
-    });
+    return res.json(accepted);
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     res.status(500).json({ error: "Could not process forgot password request" });
   }
 });
@@ -1168,28 +1240,27 @@ app.post("/api/auth/reset-password", async (req, res) => {
     const token = String(req.body.token || "").trim();
     const newPassword = String(req.body.newPassword || "");
 
-    if (!token || !newPassword) {
+    if (!/^[a-f0-9]{64}$/.test(token) || !newPassword) {
       return res.status(400).json({ error: "Token and new password are required" });
     }
 
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-    const user = await models.User.findOne({
-      resetTokenHash: tokenHash,
-      resetTokenExpiresAt: { $gt: new Date() }
+    if (!security.passwordAllowed(newPassword)) {
+      return res.status(400).json({ error: "Use a password of at least 12 characters and at most 72 bytes" });
+    }
+    const filter = { resetTokenHash: tokenHash, resetTokenExpiresAt: { $gt: new Date() } };
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    const result = await models.User.updateOne(filter, {
+      $set: { passwordHash, resetTokenHash: null, resetTokenExpiresAt: null },
+      $inc: { sessionVersion: 1 }
     });
-
-    if (!user) {
+    if (!result.modifiedCount) {
       return res.status(400).json({ error: "Reset token is invalid or expired" });
     }
 
-    user.passwordHash = await bcrypt.hash(newPassword, 10);
-    user.resetTokenHash = null;
-    user.resetTokenExpiresAt = null;
-    await user.save();
-
     res.json({ ok: true, message: "Password reset successful" });
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     res.status(500).json({ error: "Password reset failed" });
   }
 });
@@ -1202,22 +1273,6 @@ app.post("/api/auth/logout", (req, res) => {
 
 app.get("/api/auth/me", (req, res) => {
   res.json({ user: req.session.user || null });
-});
-
-app.get("/api/auth/check-email", async (req, res) => {
-  const email = normalizeEmail(req.query.email);
-  if (!email) {
-    return res.status(400).json({ error: "Email is required" });
-  }
-  if (!isAllowedCustomerEmailDomain(email)) {
-    return res.status(400).json({ error: "Use a valid Gmail or Yahoo email address (example@gmail.com)" });
-  }
-
-  const existingUser = await models.User.findOne({ email }).select("isEmailVerified").lean();
-  return res.json({
-    available: !existingUser,
-    requiresEmailVerification: existingUser ? !isUserEmailVerified(existingUser) : false
-  });
 });
 
 app.patch("/api/auth/profile", requireAuth, async (req, res) => {
@@ -1262,7 +1317,7 @@ app.patch("/api/auth/profile", requireAuth, async (req, res) => {
 
     return res.json({ user: req.session.user });
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     return res.status(500).json({ error: "Could not update profile" });
   }
 });
@@ -1280,7 +1335,7 @@ app.delete("/api/auth/account", requireAuth, async (req, res) => {
       res.json({ ok: true });
     });
   } catch (err) {
-    console.error(err);
+    console.error("API operation failed", err.name);
     res.status(500).json({ error: "Could not delete account" });
   }
 });
@@ -1289,17 +1344,20 @@ app.post("/api/admin/login", async (req, res) => {
   const email = normalizeEmail(req.body.email);
   const password = String(req.body.password || "");
 
-  const adminEmail = normalizeEmail(process.env.ADMIN_EMAIL || "admin@myfarms.com");
-  const adminPassword = String(process.env.ADMIN_PASSWORD || "admin123");
+  const adminEmail = normalizeEmail(process.env.ADMIN_EMAIL);
+  const adminHash = process.env.ADMIN_PASSWORD_HASH;
+  if (!email || !password || Buffer.byteLength(password) > 72) {
+    return res.status(401).json({ error: "Invalid admin credentials" });
+  }
 
-  if (email === adminEmail && password === adminPassword) {
-    req.session.admin = {
+  if (email === adminEmail && adminHash && await bcrypt.compare(password, adminHash)) {
+    await security.regenerateSession(req, "admin", {
       email: adminEmail,
       name: "Owner Admin",
       role: "Owner",
       isOwner: true,
       permissions: ADMIN_PERMISSION_KEYS
-    };
+    });
     return res.json({ admin: req.session.admin, permissionsCatalog: ADMIN_PERMISSIONS });
   }
 
@@ -1313,14 +1371,15 @@ app.post("/api/admin/login", async (req, res) => {
     return res.status(401).json({ error: "Invalid admin credentials" });
   }
 
-  req.session.admin = {
+  await security.regenerateSession(req, "admin", {
     id: String(employee._id),
     email: employee.email,
     name: employee.name,
     role: employee.role,
     isOwner: false,
-    permissions: normalizeAdminPermissions(employee.permissions || [])
-  };
+    permissions: permissionsForRole(employee.permissions, employee.role),
+    sessionVersion: employee.sessionVersion || 0
+  });
   return res.json({ admin: req.session.admin, permissionsCatalog: ADMIN_PERMISSIONS });
 });
 
@@ -1330,14 +1389,14 @@ app.post("/api/admin/logout", (req, res) => {
 });
 
 app.get("/api/admin/me", (req, res) => {
-  res.json({ admin: req.session.admin || null, permissionsCatalog: ADMIN_PERMISSIONS });
+  res.json({ admin: req.session.admin || null, permissionsCatalog: req.session.admin ? ADMIN_PERMISSIONS : undefined });
 });
 
 app.post("/api/admin/change-password", requireAdmin, async (req, res) => {
   try {
     if (req.session.admin?.isOwner) {
       return res.status(400).json({
-        error: "Owner admin password is managed through ADMIN_PASSWORD environment variable"
+        error: "Owner admin password is managed through ADMIN_PASSWORD_HASH environment variable"
       });
     }
 
@@ -1346,8 +1405,8 @@ app.post("/api/admin/change-password", requireAdmin, async (req, res) => {
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ error: "Current password and new password are required" });
     }
-    if (newPassword.length < 8) {
-      return res.status(400).json({ error: "New password must be at least 8 characters" });
+    if (!security.passwordAllowed(newPassword)) {
+      return res.status(400).json({ error: "New password must be at least 12 characters and at most 72 bytes" });
     }
 
     const employee = await models.AdministrativeEmployee.findById(req.session.admin.id);
@@ -1361,11 +1420,12 @@ app.post("/api/admin/change-password", requireAdmin, async (req, res) => {
       return res.status(401).json({ error: "Current password is incorrect" });
     }
 
-    employee.passwordHash = await bcrypt.hash(newPassword, 10);
+    employee.passwordHash = await bcrypt.hash(newPassword, 12);
+    employee.sessionVersion = (employee.sessionVersion || 0) + 1;
     await employee.save();
     res.json({ ok: true });
   } catch (err) {
-    console.error("Failed to change admin password:", err.message);
+    console.error("Failed to change admin password");
     res.status(500).json({ error: "Could not update password" });
   }
 });
@@ -1382,7 +1442,7 @@ app.get("/api/admin/employees", requireAdminPermission("administration"), async 
   res.json({ employees: employees.map(serializeAdministrativeEmployee), permissions: ADMIN_PERMISSIONS });
 });
 
-app.post("/api/admin/employees", requireAdminPermission("administration"), (req, res) => {
+app.post("/api/admin/employees", requireOwner, (req, res) => {
   uploadImage.single("employeePhoto")(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || "Employee photo upload failed" });
@@ -1402,11 +1462,11 @@ app.post("/api/admin/employees", requireAdminPermission("administration"), (req,
       if (!isAllowedEmployeeEmailDomain(email)) {
         return res.status(400).json({ error: "Use a valid Gmail address for the employee account" });
       }
-      if (!isValidContactNumber(phoneNumber)) return res.status(400).json({ error: "Please enter a valid 10-digit phone number" });
+      if (!orderLogic.isValidContactNumber(phoneNumber)) return res.status(400).json({ error: "Please enter a valid 10-digit phone number" });
       if (Number.isNaN(dateOfBirth.getTime())) return res.status(400).json({ error: "Valid date of birth is required" });
       if (!isValidAadhaarNumber(aadhaarNumber)) return res.status(400).json({ error: "Please enter a valid 12-digit Aadhaar number" });
       if (!role) return res.status(400).json({ error: "Employee role is required" });
-      if (password.length < 8) return res.status(400).json({ error: "Temporary password must be at least 8 characters" });
+      if (!security.passwordAllowed(password)) return res.status(400).json({ error: "Temporary password must be at least 12 characters and at most 72 bytes" });
       if (!permissions.length) return res.status(400).json({ error: "Select at least one admin feature access" });
       if (permissions.includes("delivery_assign") && !isPermissionAllowedForRole("delivery_assign", role)) {
         return res.status(400).json({ error: "Only Inventory Associate, Operations Manager, or Admin Assistant can assign deliveries" });
@@ -1429,7 +1489,7 @@ app.post("/api/admin/employees", requireAdminPermission("administration"), (req,
         employeePhotoPath,
         aadhaarLast4: aadhaarNumber.slice(-4),
         aadhaarHash: hashAadhaarNumber(aadhaarNumber),
-        passwordHash: await bcrypt.hash(password, 10),
+        passwordHash: await bcrypt.hash(password, 12),
         permissions,
         active: true
       });
@@ -1440,8 +1500,7 @@ app.post("/api/admin/employees", requireAdminPermission("administration"), (req,
             sendAdministrativeEmployeeWelcomeEmail({
               toEmail: employee.email,
               employeeName: employee.name,
-              role: employee.role,
-              temporaryPassword: password
+              role: employee.role
             }),
             15000,
             "Administrative employee welcome email"
@@ -1454,13 +1513,13 @@ app.post("/api/admin/employees", requireAdminPermission("administration"), (req,
       if (createErr instanceof SyntaxError) {
         return res.status(400).json({ error: "Invalid permissions payload" });
       }
-      console.error("Failed to create administrative employee:", createErr.message);
+      console.error("Failed to create administrative employee");
       return res.status(500).json({ error: "Could not create administrative employee" });
     }
   });
 });
 
-app.put("/api/admin/employees/:id", requireAdminPermission("administration"), (req, res) => {
+app.put("/api/admin/employees/:id", requireOwner, (req, res) => {
   uploadImage.single("employeePhoto")(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || "Employee photo upload failed" });
@@ -1484,7 +1543,7 @@ app.put("/api/admin/employees/:id", requireAdminPermission("administration"), (r
       if (!isAllowedEmployeeEmailDomain(email)) {
         return res.status(400).json({ error: "Use a valid Gmail address for the employee account" });
       }
-      if (!isValidContactNumber(phoneNumber)) return res.status(400).json({ error: "Please enter a valid 10-digit phone number" });
+      if (!orderLogic.isValidContactNumber(phoneNumber)) return res.status(400).json({ error: "Please enter a valid 10-digit phone number" });
       if (Number.isNaN(dateOfBirth.getTime())) return res.status(400).json({ error: "Valid date of birth is required" });
       if (!role) return res.status(400).json({ error: "Employee role is required" });
       if (!permissions.length) return res.status(400).json({ error: "Select at least one admin feature access" });
@@ -1494,7 +1553,7 @@ app.put("/api/admin/employees/:id", requireAdminPermission("administration"), (r
       if (permissions.includes("delivery_supervisor") && !isPermissionAllowedForRole("delivery_supervisor", role)) {
         return res.status(400).json({ error: "Only Inventory Associate or Operations Manager can use Delivery Supervisor Dashboard" });
       }
-      if (password && password.length < 8) return res.status(400).json({ error: "New password must be at least 8 characters" });
+      if (password && !security.passwordAllowed(password)) return res.status(400).json({ error: "New password must be at least 12 characters and at most 72 bytes" });
       if (aadhaarNumber && !isValidAadhaarNumber(aadhaarNumber)) {
         return res.status(400).json({ error: "Please enter a valid 12-digit Aadhaar number" });
       }
@@ -1509,7 +1568,10 @@ app.put("/api/admin/employees/:id", requireAdminPermission("administration"), (r
       employee.role = role;
       employee.permissions = permissions;
       employee.active = active;
-      if (password) employee.passwordHash = await bcrypt.hash(password, 10);
+      if (password) {
+        employee.passwordHash = await bcrypt.hash(password, 12);
+        employee.sessionVersion = (employee.sessionVersion || 0) + 1;
+      }
       if (aadhaarNumber) {
         employee.aadhaarLast4 = aadhaarNumber.slice(-4);
         employee.aadhaarHash = hashAadhaarNumber(aadhaarNumber);
@@ -1524,13 +1586,13 @@ app.put("/api/admin/employees/:id", requireAdminPermission("administration"), (r
       if (updateErr instanceof SyntaxError) {
         return res.status(400).json({ error: "Invalid permissions payload" });
       }
-      console.error("Failed to update administrative employee:", updateErr.message);
+      console.error("Failed to update administrative employee");
       return res.status(500).json({ error: "Could not update administrative employee" });
     }
   });
 });
 
-app.delete("/api/admin/employees/:id", requireAdminPermission("administration"), async (req, res) => {
+app.delete("/api/admin/employees/:id", requireOwner, async (req, res) => {
   const result = await models.AdministrativeEmployee.deleteOne({ _id: req.params.id });
   if (!result.deletedCount) return res.status(404).json({ error: "Administrative employee not found" });
   res.json({ ok: true });
@@ -1640,7 +1702,7 @@ app.put("/api/admin/products/:id", requireAdminPermission("products"), (req, res
 
       res.json({ ok: true });
     } catch (updateErr) {
-      console.error("Failed to update product:", updateErr.message);
+      console.error("Failed to update product");
       res.status(500).json({ error: "Could not update product" });
     }
   });
@@ -2062,7 +2124,7 @@ app.post("/api/admin/products", requireAdminPermission("products"), (req, res) =
         }
       });
     } catch (createErr) {
-      console.error("Failed to create product:", createErr.message);
+      console.error("Failed to create product");
       return res.status(500).json({ error: "Could not create product" });
     }
   });
@@ -2081,128 +2143,123 @@ app.post("/api/orders", requireAuth, async (req, res) => {
       tipAmount
     });
 
-    const resolvedItems = [];
-    let subtotalAmount = 0;
+    const { order, emailPayload, walletCoinsRedeemed, walletDiscountAmount, coinsEarned, nextWalletBalance, finalTotal } =
+      await runOrderWrite(async () => {
+        const { resolvedItems, subtotalAmount } = await resolveOrderItemsForUpdate(items);
+        const sessionUser = req.session.user;
+        const userDoc = await models.User.findById(sessionUser.id).select("email name walletCoins").lean();
+        if (!userDoc) {
+          throw createBadRequestError("User not found");
+        }
 
-    for (const rawItem of items) {
-      const product = await models.Product.findById(rawItem.productId).lean();
-      const resolvedItem = orderLogic.resolveOrderItem(rawItem, product);
-      subtotalAmount += resolvedItem.subtotal;
-      resolvedItems.push(resolvedItem);
-    }
+        const finalAddress = paymentMethod === "PICKUP" ? "Store Pickup" : address.trim();
+        const normalizedFullName = String(fullName).trim();
+        const normalizedContactNumber = String(contactNumber).trim();
+        const normalizedPromoCode = String(promoCode || "").trim();
+        const { promo, discountAmount } = await validatePromoCode({ promoCode: normalizedPromoCode, subtotalAmount });
+        const {
+          taxableAmount,
+          taxAmount,
+          walletBalance,
+          walletDiscountAmount,
+          walletCoinsRedeemed,
+          finalTotal,
+          coinsEarned
+        } = orderLogic.calculateOrderTotals({
+          subtotalAmount,
+          discountAmount,
+          tipAmount: parsedTip,
+          walletCoins: userDoc.walletCoins,
+          useWalletCoins,
+          taxRate: TAX_RATE
+        });
 
-    const sessionUser = req.session.user;
-    const userDoc = await models.User.findById(sessionUser.id).select("email name walletCoins").lean();
-    if (!userDoc) {
-      return res.status(404).json({ error: "User not found" });
-    }
+        if (security.production) await applyOrderStockDecrement(resolvedItems);
 
-    const finalAddress = paymentMethod === "PICKUP" ? "Store Pickup" : address.trim();
-    const normalizedFullName = String(fullName).trim();
-    const normalizedContactNumber = String(contactNumber).trim();
-    const normalizedPromoCode = String(promoCode || "").trim();
-    const { promo, discountAmount } = await validatePromoCode({ promoCode: normalizedPromoCode, subtotalAmount });
-    const {
-      taxableAmount,
-      taxAmount,
-      walletBalance,
-      walletDiscountAmount,
-      walletCoinsRedeemed,
-      finalTotal,
-      coinsEarned
-    } = orderLogic.calculateOrderTotals({
-      subtotalAmount,
-      discountAmount,
-      tipAmount: parsedTip,
-      walletCoins: userDoc.walletCoins,
-      useWalletCoins,
-      taxRate: TAX_RATE
-    });
+        const order = await models.Order.create({
+          userId: sessionUser.id,
+          customerName: normalizedFullName,
+          customerEmail: userDoc.email,
+          customerPhone: normalizedContactNumber,
+          tipAmount: Number(parsedTip.toFixed(2)),
+          deliveryAddress: finalAddress,
+          paymentMethod,
+          subtotalAmount: Number(subtotalAmount.toFixed(2)),
+          promoCode: promo ? promo.code : null,
+          discountAmount,
+          walletCoinsRedeemed,
+          walletDiscountAmount,
+          coinsEarned,
+          taxAmount,
+          totalAmount: finalTotal,
+          status: "PLACED",
+          items: resolvedItems.map((i) => ({
+            productId: i.productId,
+            productName: i.name,
+            variantName: i.variant,
+            unitPrice: i.unitPrice,
+            quantity: i.quantity,
+            subtotal: Number(i.subtotal.toFixed(2))
+          }))
+        });
 
-    const order = await models.Order.create({
-      userId: sessionUser.id,
-      customerName: normalizedFullName,
-      customerEmail: userDoc.email,
-      customerPhone: normalizedContactNumber,
-      tipAmount: Number(parsedTip.toFixed(2)),
-      deliveryAddress: finalAddress,
-      paymentMethod,
-      subtotalAmount: Number(subtotalAmount.toFixed(2)),
-      promoCode: promo ? promo.code : null,
-      discountAmount,
-      walletCoinsRedeemed,
-      walletDiscountAmount,
-      coinsEarned,
-      taxAmount,
-      totalAmount: finalTotal,
-      status: "PLACED",
-      items: resolvedItems.map((i) => ({
-        productId: i.productId,
-        productName: i.name,
-        variantName: i.variant,
-        unitPrice: i.unitPrice,
-        quantity: i.quantity,
-        subtotal: Number(i.subtotal.toFixed(2))
-      }))
-    });
+        const emailPayload = {
+          orderId: String(order._id),
+          customerName: normalizedFullName,
+          customerEmail: userDoc.email,
+          customerPhone: normalizedContactNumber,
+          tipAmount: Number(parsedTip.toFixed(2)),
+          paymentMethod,
+          address: finalAddress,
+          items: resolvedItems,
+          subtotalAmount: Number(subtotalAmount.toFixed(2)),
+          promoCode: promo ? promo.code : null,
+          discountAmount,
+          walletCoinsRedeemed,
+          walletDiscountAmount,
+          coinsEarned,
+          taxAmount,
+          totalAmount: finalTotal.toFixed(2)
+        };
 
-    const emailPayload = {
-      orderId: String(order._id),
-      customerName: normalizedFullName,
-      customerEmail: userDoc.email,
-      customerPhone: normalizedContactNumber,
-      tipAmount: Number(parsedTip.toFixed(2)),
-      paymentMethod,
-      address: finalAddress,
-      items: resolvedItems,
-      subtotalAmount: Number(subtotalAmount.toFixed(2)),
-      promoCode: promo ? promo.code : null,
-      discountAmount,
-      walletCoinsRedeemed,
-      walletDiscountAmount,
-      coinsEarned,
-      taxAmount,
-      totalAmount: finalTotal.toFixed(2)
-    };
+        if (!security.production) await applyOrderStockDecrement(resolvedItems);
 
-    for (const item of resolvedItems) {
-      const stockUpdate = orderLogic.buildStockUpdate(item);
-      await models.Product.updateOne(stockUpdate.filter, stockUpdate.update);
-    }
+        if (promo) {
+          await models.PromoCode.updateOne({ _id: promo._id }, { $inc: { usedCount: 1 } });
+        }
 
-    if (promo) {
-      await models.PromoCode.updateOne({ _id: promo._id }, { $inc: { usedCount: 1 } });
-    }
+        let nextWalletBalance = walletBalance;
+        const walletTransactions = [];
+        if (walletCoinsRedeemed > 0) {
+          nextWalletBalance -= walletCoinsRedeemed;
+          walletTransactions.push({
+            userId: sessionUser.id,
+            orderId: order._id,
+            type: "REDEEM",
+            coins: -walletCoinsRedeemed,
+            description: `Redeemed on order #${String(order._id).slice(-6).toUpperCase()}`,
+            balanceAfter: nextWalletBalance
+          });
+        }
+        if (coinsEarned > 0) {
+          nextWalletBalance += coinsEarned;
+          walletTransactions.push({
+            userId: sessionUser.id,
+            orderId: order._id,
+            type: "EARN",
+            coins: coinsEarned,
+            description: `Earned from order #${String(order._id).slice(-6).toUpperCase()}`,
+            balanceAfter: nextWalletBalance
+          });
+        }
+        if (walletTransactions.length) {
+          await models.User.updateOne({ _id: sessionUser.id }, { $set: { walletCoins: nextWalletBalance } });
+          await models.WalletTransaction.insertMany(walletTransactions);
+        }
 
-    let nextWalletBalance = walletBalance;
-    const walletTransactions = [];
-    if (walletCoinsRedeemed > 0) {
-      nextWalletBalance -= walletCoinsRedeemed;
-      walletTransactions.push({
-        userId: sessionUser.id,
-        orderId: order._id,
-        type: "REDEEM",
-        coins: -walletCoinsRedeemed,
-        description: `Redeemed on order #${String(order._id).slice(-6).toUpperCase()}`,
-        balanceAfter: nextWalletBalance
+        return { order, emailPayload, walletCoinsRedeemed, walletDiscountAmount, coinsEarned, nextWalletBalance, finalTotal };
       });
-    }
-    if (coinsEarned > 0) {
-      nextWalletBalance += coinsEarned;
-      walletTransactions.push({
-        userId: sessionUser.id,
-        orderId: order._id,
-        type: "EARN",
-        coins: coinsEarned,
-        description: `Earned from order #${String(order._id).slice(-6).toUpperCase()}`,
-        balanceAfter: nextWalletBalance
-      });
-    }
-    if (walletTransactions.length) {
-      await models.User.updateOne({ _id: sessionUser.id }, { $set: { walletCoins: nextWalletBalance } });
-      await models.WalletTransaction.insertMany(walletTransactions);
-      req.session.user = { ...req.session.user, walletCoins: nextWalletBalance };
-    }
+    req.session.user = { ...req.session.user, walletCoins: nextWalletBalance };
 
     res.status(201).json({
       orderId: String(order._id),
@@ -2226,7 +2283,7 @@ app.post("/api/orders", requireAuth, async (req, res) => {
         .filter((result) => result.status === "rejected")
         .map((result) => (result.reason && result.reason.message ? result.reason.message : "Unknown email error"));
       if (failures.length) {
-        console.error("Order created but some emails failed:", failures.join(" | "));
+        console.error("Order created but some emails failed");
       }
     }, "Order email background job failed");
 
@@ -2235,7 +2292,7 @@ app.post("/api/orders", requireAuth, async (req, res) => {
     if (err && err.statusCode) {
       return res.status(err.statusCode).json({ error: err.message });
     }
-    console.error(err);
+    console.error("API operation failed", err.name);
     res.status(500).json({ error: "Could not create order" });
   }
 });
@@ -2300,33 +2357,39 @@ app.post("/api/orders/:id/reorder", requireAuth, async (req, res) => {
 
 app.post("/api/orders/:id/cancel", requireAuth, async (req, res) => {
   try {
-    const order = await models.Order.findOne({ _id: req.params.id, userId: req.session.user.id });
-    if (!order) return res.status(404).json({ error: "Order not found" });
-    const manageInfo = getOrderManageInfo(order);
-    if (!manageInfo.canManage) {
-      return res.status(400).json({ error: "Order can be canceled only within 2 hours while it is not out for delivery" });
-    }
+    const result = await runOrderWrite(async () => {
+      const order = await models.Order.findOne({ _id: req.params.id, userId: req.session.user.id });
+      if (!order) return { code: 404, error: "Order not found" };
+      const manageInfo = getOrderManageInfo(order);
+      if (!manageInfo.canManage) {
+        return { code: 400, error: "Order can be canceled only within 2 hours while it is not out for delivery" };
+      }
 
-    await restoreOrderStock(order.items || []);
-    order.status = "CANCELED";
-    order.cancelNote = "Canceled by customer within manage window";
-    order.modifiedAt = new Date();
-    order.modifiedCount = Number(order.modifiedCount || 0) + 1;
-    await order.save();
+      await restoreOrderStock(order.items || []);
+      order.status = "CANCELED";
+      order.cancelNote = "Canceled by customer within manage window";
+      order.modifiedAt = new Date();
+      order.modifiedCount = Number(order.modifiedCount || 0) + 1;
+      await order.save();
 
-    let walletBalance = null;
-    const user = await models.User.findById(req.session.user.id).select("walletCoins");
-    if (user) {
-      const currentBalance = Math.max(0, Math.floor(Number(user.walletCoins || 0)));
-      walletBalance = Math.max(0, currentBalance + Number(order.walletCoinsRedeemed || 0) - Number(order.coinsEarned || 0));
-      user.walletCoins = walletBalance;
-      await user.save();
-      req.session.user = { ...req.session.user, walletCoins: walletBalance };
-    }
+      let walletBalance = null;
+      const user = await models.User.findById(req.session.user.id).select("walletCoins");
+      if (user) {
+        const currentBalance = Math.max(0, Math.floor(Number(user.walletCoins || 0)));
+        walletBalance = Math.max(0, currentBalance + Number(order.walletCoinsRedeemed || 0) - Number(order.coinsEarned || 0));
+        user.walletCoins = walletBalance;
+        await user.save();
+      }
+
+      return { order, walletBalance };
+    });
+    if (result.error) return res.status(result.code).json({ error: result.error });
+    const { order, walletBalance } = result;
+    if (walletBalance !== null) req.session.user = { ...req.session.user, walletCoins: walletBalance };
 
     res.json({ ok: true, status: order.status, walletBalance });
   } catch (err) {
-    console.error("Failed to cancel customer order:", err.message);
+    console.error("Failed to cancel customer order", err.name);
     res.status(500).json({ error: "Could not cancel order" });
   }
 });
@@ -2336,65 +2399,71 @@ app.put("/api/orders/:id/items", requireAuth, async (req, res) => {
   let restoredOriginalStock = false;
   let appliedNewStock = false;
   try {
-    const order = await models.Order.findOne({ _id: req.params.id, userId: req.session.user.id });
-    if (!order) return res.status(404).json({ error: "Order not found" });
-    const manageInfo = getOrderManageInfo(order);
-    if (!manageInfo.canManage) {
-      return res.status(400).json({ error: "Order can be modified only within 2 hours while it is not out for delivery" });
-    }
-
-    originalItems = (order.items || []).map((item) => item.toObject ? item.toObject() : item);
-    await restoreOrderStock(order.items || []);
-    restoredOriginalStock = true;
-    const { resolvedItems, subtotalAmount } = await resolveOrderItemsForUpdate(req.body.items);
-    const { promo, discountAmount } = await validatePromoCode({ promoCode: order.promoCode || "", subtotalAmount });
-    const previousWalletCoinsRedeemed = Number(order.walletCoinsRedeemed || 0);
-    const totals = orderLogic.calculateOrderTotals({
-      subtotalAmount,
-      discountAmount,
-      tipAmount: order.tipAmount,
-      walletCoins: order.walletCoinsRedeemed,
-      useWalletCoins: Number(order.walletCoinsRedeemed || 0) > 0,
-      taxRate: TAX_RATE
-    });
-
-    await applyOrderStockDecrement(resolvedItems);
-    appliedNewStock = true;
-
-    const previousCoinsEarned = Number(order.coinsEarned || 0);
-    order.subtotalAmount = Number(subtotalAmount.toFixed(2));
-    order.promoCode = promo ? promo.code : null;
-    order.discountAmount = discountAmount;
-    order.walletDiscountAmount = totals.walletDiscountAmount;
-    order.walletCoinsRedeemed = totals.walletCoinsRedeemed;
-    order.coinsEarned = totals.coinsEarned;
-    order.taxAmount = totals.taxAmount;
-    order.totalAmount = totals.finalTotal;
-    order.modifiedAt = new Date();
-    order.modifiedCount = Number(order.modifiedCount || 0) + 1;
-    order.items = resolvedItems.map((i) => ({
-      productId: i.productId,
-      productName: i.name,
-      variantName: i.variant,
-      unitPrice: i.unitPrice,
-      quantity: i.quantity,
-      subtotal: Number(i.subtotal.toFixed(2))
-    }));
-    await order.save();
-
-    let walletBalance = null;
-    const earnedDelta = totals.coinsEarned - previousCoinsEarned;
-    const redeemedDelta = previousWalletCoinsRedeemed - totals.walletCoinsRedeemed;
-    const walletDelta = earnedDelta + redeemedDelta;
-    if (walletDelta) {
-      const user = await models.User.findById(req.session.user.id).select("walletCoins");
-      if (user) {
-        walletBalance = Math.max(0, Math.floor(Number(user.walletCoins || 0)) + walletDelta);
-        user.walletCoins = walletBalance;
-        await user.save();
-        req.session.user = { ...req.session.user, walletCoins: walletBalance };
+    const result = await runOrderWrite(async () => {
+      const order = await models.Order.findOne({ _id: req.params.id, userId: req.session.user.id });
+      if (!order) return { code: 404, error: "Order not found" };
+      const manageInfo = getOrderManageInfo(order);
+      if (!manageInfo.canManage) {
+        return { code: 400, error: "Order can be modified only within 2 hours while it is not out for delivery" };
       }
-    }
+
+      originalItems = (order.items || []).map((item) => item.toObject ? item.toObject() : item);
+      await restoreOrderStock(order.items || []);
+      restoredOriginalStock = true;
+      const { resolvedItems, subtotalAmount } = await resolveOrderItemsForUpdate(req.body.items);
+      const { promo, discountAmount } = await validatePromoCode({ promoCode: order.promoCode || "", subtotalAmount });
+      const previousWalletCoinsRedeemed = Number(order.walletCoinsRedeemed || 0);
+      const totals = orderLogic.calculateOrderTotals({
+        subtotalAmount,
+        discountAmount,
+        tipAmount: order.tipAmount,
+        walletCoins: order.walletCoinsRedeemed,
+        useWalletCoins: Number(order.walletCoinsRedeemed || 0) > 0,
+        taxRate: TAX_RATE
+      });
+
+      await applyOrderStockDecrement(resolvedItems);
+      appliedNewStock = true;
+
+      const previousCoinsEarned = Number(order.coinsEarned || 0);
+      order.subtotalAmount = Number(subtotalAmount.toFixed(2));
+      order.promoCode = promo ? promo.code : null;
+      order.discountAmount = discountAmount;
+      order.walletDiscountAmount = totals.walletDiscountAmount;
+      order.walletCoinsRedeemed = totals.walletCoinsRedeemed;
+      order.coinsEarned = totals.coinsEarned;
+      order.taxAmount = totals.taxAmount;
+      order.totalAmount = totals.finalTotal;
+      order.modifiedAt = new Date();
+      order.modifiedCount = Number(order.modifiedCount || 0) + 1;
+      order.items = resolvedItems.map((i) => ({
+        productId: i.productId,
+        productName: i.name,
+        variantName: i.variant,
+        unitPrice: i.unitPrice,
+        quantity: i.quantity,
+        subtotal: Number(i.subtotal.toFixed(2))
+      }));
+      await order.save();
+
+      let walletBalance = null;
+      const earnedDelta = totals.coinsEarned - previousCoinsEarned;
+      const redeemedDelta = previousWalletCoinsRedeemed - totals.walletCoinsRedeemed;
+      const walletDelta = earnedDelta + redeemedDelta;
+      if (walletDelta) {
+        const user = await models.User.findById(req.session.user.id).select("walletCoins");
+        if (user) {
+          walletBalance = Math.max(0, Math.floor(Number(user.walletCoins || 0)) + walletDelta);
+          user.walletCoins = walletBalance;
+          await user.save();
+        }
+      }
+
+      return { order, walletBalance };
+    });
+    if (result.error) return res.status(result.code).json({ error: result.error });
+    const { order, walletBalance } = result;
+    if (walletBalance !== null) req.session.user = { ...req.session.user, walletCoins: walletBalance };
 
     res.json({
       ok: true,
@@ -2410,21 +2479,21 @@ app.put("/api/orders/:id/items", requireAuth, async (req, res) => {
       walletBalance
     });
   } catch (err) {
-    if (restoredOriginalStock && !appliedNewStock && originalItems) {
+    if (!security.production && restoredOriginalStock && !appliedNewStock && originalItems) {
       await decrementSavedOrderStock(originalItems).catch((stockErr) => {
-        console.error("Failed to restore original stock after modify error:", stockErr.message);
+        console.error("Failed to restore original stock after modify error");
       });
     }
     if (err && err.statusCode) {
       return res.status(err.statusCode).json({ error: err.message });
     }
-    console.error("Failed to modify customer order:", err.message);
+    console.error("Failed to modify customer order");
     res.status(500).json({ error: "Could not modify order" });
   }
 });
 
 app.post("/api/complaints", requireAuth, (req, res) => {
-  uploadComplaintImage.single("proofImage")(req, res, async (err) => {
+  uploadImage.single("proofImage")(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || "Image upload failed" });
     }
@@ -2437,11 +2506,11 @@ app.post("/api/complaints", requireAuth, (req, res) => {
         .toUpperCase();
       const issue = String(req.body.issue || "").trim();
 
-      if (!orderNumberInput || orderNumberInput.length < 4) {
+      if (!/^[0-9A-F]{4,24}$/.test(orderNumberInput)) {
         return res.status(400).json({ error: "Valid order number is required" });
       }
-      if (issue.length < 10) {
-        return res.status(400).json({ error: "Please describe the issue in at least 10 characters" });
+      if (issue.length < 10 || issue.length > 4000) {
+        return res.status(400).json({ error: "Please describe the issue in 10 to 4000 characters" });
       }
 
       const orders = await models.Order.find({ userId: req.session.user.id }).select("_id").lean();
@@ -2478,7 +2547,7 @@ app.post("/api/complaints", requireAuth, (req, res) => {
           customerEmail: complaint.customerEmail
         });
       } catch (mailErr) {
-        console.error("Complaint created but email failed:", mailErr.message);
+        console.error("Complaint created but email failed");
       }
 
       res.status(201).json({
@@ -2487,11 +2556,34 @@ app.post("/api/complaints", requireAuth, (req, res) => {
         ticketNumber: String(complaint._id).slice(-6).toUpperCase()
       });
     } catch (createErr) {
-      console.error("Failed to create complaint:", createErr.message);
+      console.error("Failed to create complaint");
       res.status(500).json({ error: "Could not submit complaint" });
     }
   });
 });
+
+app.get("/api/complaints/:id/proof", async (req, res) => {
+  if (!req.session.user && !hasAdminPermission(req.session.admin, "complaints")) {
+    return res.status(401).json({ error: "Authentication required" });
+  }
+  if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.sendStatus(404);
+  const filter = { _id: req.params.id };
+  if (!hasAdminPermission(req.session.admin, "complaints")) filter.userId = req.session.user.id;
+  const complaint = await models.Complaint.findOne(filter).select("proofImagePath").lean();
+  return sendPrivateImage(res, complaint?.proofImagePath);
+});
+
+app.get("/api/admin/employees/:id/photo",
+  requireAnyAdminPermission(["administration", "delivery_assign", "delivery_supervisor"]),
+  async (req, res) => {
+    if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.sendStatus(404);
+    const employee = await models.AdministrativeEmployee.findById(req.params.id).select("employeePhotoPath role").lean();
+    if (!hasAdminPermission(req.session.admin, "administration") && employee?.role !== "Delivery Associate") {
+      return res.sendStatus(404);
+    }
+    return sendPrivateImage(res, employee?.employeePhotoPath);
+  }
+);
 
 app.get("/api/complaints/my", requireAuth, async (req, res) => {
   await cleanupOldComplaints();
@@ -2505,7 +2597,7 @@ app.get("/api/complaints/my", requireAuth, async (req, res) => {
       ticketNumber: String(c._id).slice(-6).toUpperCase(),
       orderNumber: c.orderNumber,
       issue: c.issue,
-      proofImagePath: c.proofImagePath || null,
+      proofImagePath: c.proofImagePath ? `/api/complaints/${c._id}/proof` : null,
       status: c.status,
       adminReply: c.adminReply || null,
       repliedAt: c.repliedAt || null,
@@ -2523,8 +2615,20 @@ app.get("/api/admin/orders", requireAnyAdminPermission(["orders", "alerts", "del
   const status = String(_req.query.status || "").trim();
   const category = String(_req.query.category || "").trim();
 
+  const fullAccess = hasAdminPermission(_req.session.admin, "orders");
+  const assignmentAccess = hasAdminPermission(_req.session.admin, "delivery_assign");
+  const assignmentView = assignmentAccess && !status;
   const query = {};
   if (status) query.status = status;
+  if (!fullAccess) {
+    if (assignmentView) {
+      query.deliveryEmployeeId = null;
+      query.paymentMethod = "COD";
+      query.status = { $nin: ["DELIVERED", "CANCELED"] };
+    } else {
+      query.status = "PLACED";
+    }
+  }
   if (dateFrom || dateTo) {
     query.createdAt = {};
     if (dateFrom) query.createdAt.$gte = dateFrom;
@@ -2549,9 +2653,9 @@ app.get("/api/admin/orders", requireAnyAdminPermission(["orders", "alerts", "del
     orders: orders.map((o) => ({
       id: String(o._id),
       customerName: o.customerName,
-      customerEmail: o.customerEmail,
-      customerPhone: o.customerPhone,
-      deliveryAddress: o.deliveryAddress,
+      customerEmail: fullAccess ? o.customerEmail : undefined,
+      customerPhone: fullAccess || assignmentView ? o.customerPhone : undefined,
+      deliveryAddress: fullAccess ? o.deliveryAddress : undefined,
       paymentMethod: o.paymentMethod,
       subtotalAmount: o.subtotalAmount || 0,
       discountAmount: o.discountAmount || 0,
@@ -2560,12 +2664,12 @@ app.get("/api/admin/orders", requireAnyAdminPermission(["orders", "alerts", "del
       promoCode: o.promoCode || null,
       totalAmount: o.totalAmount,
       status: o.status,
-      cancelNote: o.cancelNote || null,
+      cancelNote: fullAccess ? o.cancelNote || null : undefined,
       modifiedAt: o.modifiedAt || null,
       modifiedCount: o.modifiedCount || 0,
-      delivery: serializeOrderDelivery(o),
+      delivery: fullAccess ? serializeOrderDelivery(o) : undefined,
       createdAt: o.createdAt,
-      items: (o.items || []).map((it) => ({
+      items: (fullAccess ? o.items || [] : []).map((it) => ({
         productId: String(it.productId),
         productName: it.productName,
         variantName: it.variantName,
@@ -2822,7 +2926,7 @@ app.post("/api/admin/orders/:id/assign-delivery", requireAdminPermission("delive
 
     res.json({ ok: true, assignedTo: serializeDeliveryEmployee(employee), status: order.status });
   } catch (err) {
-    console.error("Failed to assign delivery:", err.message);
+    console.error("Failed to assign delivery");
     res.status(500).json({ error: "Could not assign delivery" });
   }
 });
@@ -2880,7 +2984,7 @@ app.post("/api/admin/deliveries/:id/status", requireAdminPermission("delivery_ag
     const status = String(req.body.status || "").trim();
     const cancelNote = String(req.body.cancelNote || "").trim();
     if (!allowed.includes(status)) return res.status(400).json({ error: "Invalid delivery status" });
-    if (status === "CANCELED" && cancelNote.length < 3) {
+    if (status === "CANCELED" && (cancelNote.length < 3 || cancelNote.length > 500)) {
       return res.status(400).json({ error: "Cancel reason is required" });
     }
 
@@ -2922,7 +3026,7 @@ app.post("/api/admin/deliveries/:id/status", requireAdminPermission("delivery_ag
       "Delivery status updated but customer email failed"
     );
   } catch (err) {
-    console.error("Failed to update delivery status:", err.message);
+    console.error("Failed to update delivery status");
     res.status(500).json({ error: "Could not update delivery status" });
   }
 });
@@ -2945,7 +3049,7 @@ app.get("/api/admin/complaints", requireAdminPermission("complaints"), async (re
       ticketNumber: String(c._id).slice(-6).toUpperCase(),
       orderNumber: c.orderNumber,
       issue: c.issue,
-      proofImagePath: c.proofImagePath || null,
+      proofImagePath: c.proofImagePath ? `/api/complaints/${c._id}/proof` : null,
       customerName: c.customerName,
       customerEmail: c.customerEmail,
       status: c.status,
@@ -2966,8 +3070,8 @@ app.post("/api/admin/complaints/:id/reply", requireAdminPermission("complaints")
     if (!replyMessage && !closeTicket) {
       return res.status(400).json({ error: "Provide a reply or close the ticket" });
     }
-    if (replyMessage && replyMessage.length < 3) {
-      return res.status(400).json({ error: "Reply should be at least 3 characters" });
+    if (replyMessage && (replyMessage.length < 3 || replyMessage.length > 4000)) {
+      return res.status(400).json({ error: "Reply should be 3 to 4000 characters" });
     }
 
     const complaint = await models.Complaint.findById(req.params.id);
@@ -2996,13 +3100,13 @@ app.post("/api/admin/complaints/:id/reply", requireAdminPermission("complaints")
           closingNote: replyMessage || "Your complaint was reviewed by our support team."
         });
       } catch (mailErr) {
-        console.error("Complaint updated but closed email failed:", mailErr.message);
+        console.error("Complaint updated but closed email failed");
       }
     }
 
     res.json({ ok: true, status: complaint.status });
   } catch (err) {
-    console.error("Failed to update complaint:", err.message);
+    console.error("Failed to update complaint");
     res.status(500).json({ error: "Could not update complaint" });
   }
 });
@@ -3016,7 +3120,7 @@ async function updateOrderStatusHandler(req, res) {
     if (!allowed.includes(status)) {
       return res.status(400).json({ error: "Invalid status update" });
     }
-    if (status === "CANCELED" && cancelNote.length < 3) {
+    if (status === "CANCELED" && (cancelNote.length < 3 || cancelNote.length > 500)) {
       return res.status(400).json({ error: "Cancel reason is required" });
     }
 
@@ -3059,7 +3163,7 @@ async function updateOrderStatusHandler(req, res) {
 
     return;
   } catch (err) {
-    console.error("Failed to update order status:", err.message);
+    console.error("Failed to update order status");
     res.status(500).json({ error: "Could not update order status" });
   }
 }
@@ -3067,11 +3171,20 @@ async function updateOrderStatusHandler(req, res) {
 app.patch("/api/admin/orders/:id/status", requireAdminPermission("orders"), updateOrderStatusHandler);
 app.post("/api/admin/orders/:id/status", requireAdminPermission("orders"), updateOrderStatusHandler);
 
-app.get("*", (_req, res) => {
+app.use("/api", (_req, res) => res.status(404).json({ error: "API route not found" }));
+
+app.get("/", (_req, res) => {
   if (fs.existsSync(reactIndexPath)) {
     return res.sendFile(reactIndexPath);
   }
   return res.sendFile(path.join(publicDir, "index.html"));
+});
+
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.type === "entity.too.large" ? 413 : err.status === 400 || err.name === "CastError" ? 400 : 500;
+  if (status === 500) console.error("Unhandled API operation failed", err.name);
+  res.status(status).json({ error: status === 500 ? "Request failed" : "Invalid request" });
 });
 
 initDb()
@@ -3080,10 +3193,10 @@ initDb()
     await cleanupOldComplaints();
     setInterval(() => {
       cleanupOldOrders().catch((err) => {
-        console.error("Failed old-order cleanup:", err.message);
+        console.error("Failed old-order cleanup");
       });
       cleanupOldComplaints().catch((err) => {
-        console.error("Failed old-complaint cleanup:", err.message);
+        console.error("Failed old-complaint cleanup");
       });
     }, 12 * 60 * 60 * 1000);
 
@@ -3092,6 +3205,6 @@ initDb()
     });
   })
   .catch((err) => {
-    console.error("Failed to connect to MongoDB:", err.message);
+    console.error("Failed to initialize MongoDB:", err.name);
     process.exit(1);
   });

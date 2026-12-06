@@ -84,7 +84,7 @@ function computeTotal() {
 function renderNav() {
   if (state.user) {
     els.navActions.innerHTML = `
-      <span class="small muted">Hi ${state.user.name}, thanks for choosing My Farms</span>
+      <span class="small muted">Hi ${escapeHtml(state.user.name)}, thanks for choosing My Farms</span>
       <button class="btn-ghost" id="logoutBtn">Logout</button>
     `;
     document.getElementById("logoutBtn").onclick = async () => {
@@ -105,7 +105,7 @@ function renderFilters() {
   els.categoryFilters.innerHTML = categories
     .map(
       (c) =>
-        `<button class="btn-tag ${state.selectedCategory === c ? "active" : ""}" data-category="${c}">${c}</button>`
+        `<button class="btn-tag ${state.selectedCategory === c ? "active" : ""}" data-category="${escapeHtml(c)}">${escapeHtml(c)}</button>`
     )
     .join("");
 
@@ -174,12 +174,12 @@ function renderProducts() {
       (p) => `
       <article class="product-card">
         ${getProductImagePath(p.name)
-          ? `<img class="product-image" src="${getProductImagePath(p.name)}" alt="${p.name}" onerror="this.style.display='none'" />`
+          ? `<img class="product-image" src="${getProductImagePath(p.name)}" alt="${escapeHtml(p.name)}" />`
           : ""}
-        <span class="badge">${p.category}</span>
-        <h4>${p.name}</h4>
-        <p class="price">Rs.${p.price}/${p.unit}</p>
-        <button class="btn-primary" data-add="${p.id}">${p.variants.length ? "Choose Variant" : "Add to Cart"}</button>
+        <span class="badge">${escapeHtml(p.category)}</span>
+        <h4>${escapeHtml(p.name)}</h4>
+        <p class="price">Rs.${escapeHtml(p.price)}/${escapeHtml(p.unit)}</p>
+        <button class="btn-primary" data-add="${escapeHtml(p.id)}">${p.variants.length ? "Choose Variant" : "Add to Cart"}</button>
       </article>
     `
     )
@@ -208,8 +208,8 @@ function renderVariantModal(product) {
       (v, idx) => `
       <div class="cart-item">
         <div>
-          <strong>${v.name}</strong>
-          <div class="small muted">Rs.${v.price}/${product.unit}</div>
+          <strong>${escapeHtml(v.name)}</strong>
+          <div class="small muted">Rs.${escapeHtml(v.price)}/${escapeHtml(product.unit)}</div>
         </div>
         <button class="btn-primary" data-variant="${idx}">Add</button>
       </div>
@@ -235,8 +235,8 @@ function renderCart() {
         (item, idx) => `
       <div class="cart-item">
         <div>
-          <strong>${item.name}${item.variant ? ` (${item.variant})` : ""}</strong>
-          <div class="small muted">Rs.${item.price} x ${item.quantity}</div>
+          <strong>${escapeHtml(item.name)}${item.variant ? ` (${escapeHtml(item.variant)})` : ""}</strong>
+          <div class="small muted">Rs.${escapeHtml(item.price)} x ${escapeHtml(item.quantity)}</div>
         </div>
         <div>
           <button class="btn-ghost small" data-minus="${idx}">-</button>
@@ -299,8 +299,8 @@ async function renderOrders() {
       <div class="order-card">
         <strong>Order #${o.id.slice(-6).toUpperCase()}</strong>
         <div class="small muted">${new Date(o.createdAt).toLocaleString()}</div>
-        <div class="small">Payment: ${o.paymentMethod}</div>
-        <div class="small">Address: ${o.deliveryAddress}</div>
+        <div class="small">Payment: ${escapeHtml(o.paymentMethod)}</div>
+        <div class="small">Address: ${escapeHtml(o.deliveryAddress)}</div>
         <div class="small"><strong>Total: Rs.${Number(o.totalAmount).toFixed(2)}</strong></div>
       </div>
     `

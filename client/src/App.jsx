@@ -3624,16 +3624,6 @@ export default function App() {
                         showToast("Please accept My Farms Terms and Conditions");
                         return;
                       }
-                      const availability = await api(`/api/auth/check-email?email=${encodeURIComponent(email)}`);
-                      if (!availability.available) {
-                        if (availability.requiresEmailVerification) {
-                          openVerificationStep(email);
-                          showToast("This email is pending verification. Please enter the code sent to your inbox.");
-                          return;
-                        }
-                        showToast("Email is already registered. Please login or use another email.");
-                        return;
-                      }
                       payload.name = name;
                       payload.termsAccepted = true;
                       endpoint = "/api/auth/signup";

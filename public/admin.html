@@ -41,9 +41,9 @@
             <label>Current Password</label>
             <input id="adminCurrentPassword" type="password" required />
             <label>New Password</label>
-            <input id="adminNewPassword" type="password" minlength="8" required />
+            <input id="adminNewPassword" type="password" minlength="12" required />
             <label>Confirm New Password</label>
-            <input id="adminConfirmPassword" type="password" minlength="8" required />
+            <input id="adminConfirmPassword" type="password" minlength="12" required />
             <button type="submit">Update Password</button>
           </form>
         </section>
@@ -88,7 +88,7 @@
         <section class="card" data-permission="administration">
           <h2>Administration</h2>
           <div class="admin-subtools">
-            <details class="admin-list-disclosure">
+            <details class="admin-list-disclosure hidden" data-owner-only>
               <summary>Add New Administrative</summary>
               <form id="employeeForm" enctype="multipart/form-data" class="grid-form">
                 <label>Name</label>
@@ -110,7 +110,7 @@
                   <option value="Admin Assistant">Admin Assistant</option>
                 </select>
                 <label>Temporary Password</label>
-                <input id="employeePassword" type="password" minlength="8" required />
+                <input id="employeePassword" type="password" minlength="12" required />
                 <label>Employee Photo</label>
                 <input id="employeePhoto" type="file" accept=".png,.jpg,.jpeg,.webp" required />
                 <label>Tool Access</label>
@@ -119,7 +119,7 @@
               </form>
             </details>
 
-            <details class="admin-list-disclosure">
+            <details class="admin-list-disclosure hidden" data-owner-only>
               <summary>Manage Administrative</summary>
               <label>Select Administrative</label>
               <select id="manageEmployeeSelect"></select>
@@ -148,7 +148,7 @@
                 <label>Update Aadhaar Number (Optional)</label>
                 <input id="manageEmployeeAadhaar" type="text" inputmode="numeric" maxlength="12" placeholder="Leave blank to keep current" />
                 <label>New Password (Optional)</label>
-                <input id="manageEmployeePassword" type="password" minlength="8" placeholder="Leave blank to keep current" />
+                <input id="manageEmployeePassword" type="password" minlength="12" placeholder="Leave blank to keep current" />
                 <label>Replace Photo (Optional)</label>
                 <input id="manageEmployeePhoto" type="file" accept=".png,.jpg,.jpeg,.webp" />
                 <label>Tool Access</label>
@@ -390,7 +390,7 @@
     </main>
 
     <div id="toast" class="toast hidden"></div>
-    <script src="admin-config.js"></script>
+    <script src="/escape-html.js"></script>
     <script src="admin.js"></script>
   </body>
 </html>

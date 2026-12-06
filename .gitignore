@@ -18,3 +18,17 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Local credentials and private uploads
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+key.properties
+android/local.properties
+private-uploads/
+keystore.properties
+*.p12
+*.pfx

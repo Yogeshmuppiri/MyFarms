@@ -24,19 +24,19 @@ function calculateWalletDiscountFromCoins(coins) {
 }
 
 function validateOrderRequest({ items, paymentMethod, address, fullName, contactNumber, tipAmount }) {
-  if (!Array.isArray(items) || items.length === 0) {
-    failOrderValidation("Cart items are required");
+  if (!Array.isArray(items) || items.length === 0 || items.length > 100) {
+    failOrderValidation("Cart must contain between 1 and 100 items");
   }
 
   if (!["COD", "PICKUP"].includes(paymentMethod)) {
     failOrderValidation("Invalid payment method");
   }
 
-  if (paymentMethod === "COD" && (!address || String(address).trim().length < 8)) {
+  if (paymentMethod === "COD" && (typeof address !== "string" || address.trim().length < 8 || address.length > 500)) {
     failOrderValidation("Valid delivery address is required for COD");
   }
 
-  if (!fullName || String(fullName).trim().length < 2) {
+  if (typeof fullName !== "string" || fullName.trim().length < 2 || fullName.length > 120) {
     failOrderValidation("Full name is required");
   }
 

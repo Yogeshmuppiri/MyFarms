@@ -56,7 +56,7 @@ Responsive farm-to-home e-commerce platform for fresh produce, dairy, meat, oil,
 - Preferred model: `fruits-fresh-and-rotten-rkl2w/1`.
 - Supports serverless/object-detection style Roboflow responses and nested prediction payloads.
 - Local visual estimate fallback when model inference is temporarily unavailable.
-- Safe diagnostic config endpoint: `/api/freshness/config`.
+- Development diagnostic endpoint: `/api/freshness/config`.
 
 ### Customer Support
 - Customers can report order issues by order number.
@@ -66,7 +66,7 @@ Responsive farm-to-home e-commerce platform for fresh produce, dairy, meat, oil,
 - Complaint creation and closure emails.
 
 ### Admin Portal
-- Admin login/logout with credentials from environment variables.
+- Owner login uses a bcrypt hash from the environment. Employee logins use bcrypt hashes in MongoDB.
 - Dashboard KPIs: today's sales, total orders, total sales, low stock count.
 - Order trend chart with filters.
 - Top products and low-stock product lists.
@@ -95,26 +95,26 @@ Responsive farm-to-home e-commerce platform for fresh produce, dairy, meat, oil,
 ## Run Locally
 
 1. Install dependencies:
-   `npm.cmd install`
+   `npm install`
 2. Create `.env` from `.env.example` and configure at least:
    - `MONGO_URI`
    - `SESSION_SECRET`
    - `ADMIN_EMAIL`
-   - `ADMIN_PASSWORD`
+   - `ADMIN_PASSWORD_HASH`
 3. Ensure MongoDB is running locally or use MongoDB Atlas.
 4. Build frontend:
-   `npm.cmd run build:client`
+   `npm run build:client`
 5. Start app:
-   `npm.cmd start`
+   `npm start`
 6. Open:
    `http://localhost:3000`
 
 ## Frontend Dev
 
 - Run backend API:
-  `npm.cmd run dev`
+  `npm run dev`
 - Run React dev server:
-  `npm.cmd run client:dev`
+  `npm run client:dev`
 - Open Vite dev app:
   `http://localhost:5173`
 
@@ -126,7 +126,7 @@ The Vite dev server proxies `/api` and `/resources` to `http://localhost:3000`.
   `http://localhost:3000/admin.html`
 - Required `.env` values:
   - `ADMIN_EMAIL`
-  - `ADMIN_PASSWORD`
+  - `ADMIN_PASSWORD_HASH`
 
 ## Environment Variables
 
@@ -137,7 +137,7 @@ Core:
 - `SESSION_SECRET`
 - `SESSION_IDLE_MS`
 - `ADMIN_EMAIL`
-- `ADMIN_PASSWORD`
+- `ADMIN_PASSWORD_HASH`
 - `OWNER_EMAIL`
 
 Email:
@@ -184,7 +184,7 @@ Main collections:
 Render config is in `render.yaml`.
 
 Build command:
-`npm install && npm run build:client`
+`npm ci && npm run build:client`
 
 Start command:
 `npm start`
@@ -196,8 +196,18 @@ After changing Render environment variables, manually redeploy or wait for auto-
 
 ## Notes
 
-- If no email provider is configured, email content is logged to the server console.
-- Forgot-password and email-verification flows return development tokens/codes in API responses when email is not configured.
+- Without an email provider, set `ENABLE_DEV_AUTH_CODES=true` for local testing. Production requires SMTP or Brevo and suppresses development tokens and codes.
 - Freshness Lens needs `ROBOFLOW_API_KEY`; otherwise it falls back to a local estimate.
 - Camera-based features require HTTPS or localhost browser access.
 - The server serves the React build from `client/dist` when present; otherwise it falls back to `public/index.html`.
+
+## Security configuration
+
+- Use Node.js 22 or newer. Set `ADMIN_PASSWORD_HASH` to a bcrypt hash of a unique owner password with factor 12. Generate the hash locally using `bcryptjs` and a hidden prompt or standard input. Store only the hash in Render. Remove the old `ADMIN_PASSWORD` setting and rotate the password if it was reused or emailed. Employee credentials are no longer sent in welcome emails.
+- Generate a fresh `SESSION_SECRET` with `openssl rand -hex 32` and store it in the host's secret settings. Rotation signs everyone out. Pending email verification codes issued before the HMAC change must be resent.
+- Set `APP_BASE_URL` to the public HTTPS origin. Use `TRUST_PROXY_HOPS=1` only when the app is reached through one trusted proxy that sets forwarded headers. Keep `SESSION_COOKIE_SAMESITE=lax` for the web storefront. For the Android WebView, configure the exact native origin (normally `https://localhost`) in `CORS_ALLOWED_ORIGINS` and verify whether `SESSION_COOKIE_SAMESITE=none` is required on supported devices. Cross-site cookie policies may still affect native sign-in.
+- Use a dedicated MongoDB user scoped to the application database, with the permissions needed for its collections and indexes. Restrict database network access to the app's egress and use encrypted backups. Production database connections require certificate-verified TLS and customer order writes require a replica set, such as Atlas. Confirm these settings at the database host.
+- Set `ADMIN_PAGE_PATH` to an unused top-level `.html` path if you want to move the admin sign-in page. Access to administrative APIs depends on server-side permissions. An edge access policy or VPN can further restrict the console if the deployment calls for it.
+- New employee photos and complaint proofs are stored privately in MongoDB. Migrate older Cloudinary complaint and employee images to private storage and revoke the original public URLs. Review employee-data collection and retention, particularly Aadhaar and date of birth.
+- Never put a key or password in a `VITE_*` variable. Values used by the client are public in the web and Android bundles. Use secret settings on the deployment host for SMTP, Brevo, Cloudinary, Roboflow, and database credentials.
+- Rate limits run per server process. Use a shared datastore or an edge rate limiter before scaling horizontally. Test customer sign-in and recovery, native WebView cookies, admin roles, photo access, and MediaPipe after a staging deployment.

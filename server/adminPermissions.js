@@ -6,25 +6,24 @@ const ADMIN_PERMISSIONS = [
   { key: "stock", label: "Stock Control" },
   { key: "inventory_alerts", label: "Inventory Alerts" },
   { key: "orders", label: "Orders" },
-  { key: "delivery_assign", label: "Delivery Assignment" },
-  { key: "delivery_supervisor", label: "Delivery Supervisor Dashboard" },
-  { key: "delivery_agent", label: "Delivery Agent Portal" },
+  {
+    key: "delivery_assign", label: "Delivery Assignment",
+    allowedRoles: ["Inventory Associate", "Operations Manager", "Admin Assistant"]
+  },
+  {
+    key: "delivery_supervisor", label: "Delivery Supervisor Dashboard",
+    allowedRoles: ["Inventory Associate", "Operations Manager"]
+  },
+  { key: "delivery_agent", label: "Delivery Agent Portal", allowedRoles: ["Delivery Associate"] },
   { key: "complaints", label: "Customer Complaints" },
   { key: "administration", label: "Administration" }
 ];
 
 const ADMIN_PERMISSION_KEYS = ADMIN_PERMISSIONS.map((permission) => permission.key);
 
-const ROLE_LIMITED_PERMISSIONS = {
-  delivery_assign: ["Inventory Associate", "Operations Manager", "Admin Assistant"],
-  delivery_supervisor: ["Inventory Associate", "Operations Manager"],
-  delivery_agent: ["Delivery Associate"]
-};
-
 function isPermissionAllowedForRole(permission, role) {
-  const allowedRoles = ROLE_LIMITED_PERMISSIONS[permission];
-  if (!allowedRoles) return true;
-  return allowedRoles.includes(String(role || "").trim());
+  const allowedRoles = ADMIN_PERMISSIONS.find(({ key }) => key === permission)?.allowedRoles;
+  return !allowedRoles || allowedRoles.includes(String(role || "").trim());
 }
 
 function normalizeAdminPermissions(value) {
@@ -32,10 +31,54 @@ function normalizeAdminPermissions(value) {
   return [...new Set(raw.filter((permission) => ADMIN_PERMISSION_KEYS.includes(permission)))];
 }
 
+function permissionsForRole(value, role) {
+  return normalizeAdminPermissions(value).filter((permission) => isPermissionAllowedForRole(permission, role));
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.session.admin) {
+    return res.status(401).json({ error: "Admin authentication required" });
+  }
+  next();
+}
+
+function requireOwner(req, res, next) {
+  if (!req.session.admin) return res.status(401).json({ error: "Admin authentication required" });
+  if (!req.session.admin.isOwner) return res.status(403).json({ error: "Owner access required" });
+  next();
+}
+
+function hasAdminPermission(admin, permission) {
+  if (!permission) return true;
+  if (admin?.isOwner) return true;
+  return Array.isArray(admin?.permissions) && admin.permissions.includes(permission);
+}
+
+function requireAdminPermission(permission) {
+  return requireAnyAdminPermission([permission]);
+}
+
+function requireAnyAdminPermission(permissions) {
+  return (req, res, next) => {
+    if (!req.session.admin) {
+      return res.status(401).json({ error: "Admin authentication required" });
+    }
+    if (permissions.some((permission) => hasAdminPermission(req.session.admin, permission))) {
+      return next();
+    }
+    return res.status(403).json({ error: "You do not have access to this admin feature" });
+  };
+}
+
 module.exports = {
   ADMIN_PERMISSIONS,
   ADMIN_PERMISSION_KEYS,
-  ROLE_LIMITED_PERMISSIONS,
   isPermissionAllowedForRole,
-  normalizeAdminPermissions
+  normalizeAdminPermissions,
+  permissionsForRole,
+  hasAdminPermission,
+  requireAdmin,
+  requireOwner,
+  requireAdminPermission,
+  requireAnyAdminPermission
 };

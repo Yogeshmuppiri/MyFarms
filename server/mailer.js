@@ -30,6 +30,7 @@ function createTransporter() {
     host: process.env.SMTP_HOST,
     port: Number(process.env.SMTP_PORT || 587),
     secure: String(process.env.SMTP_SECURE || "false") === "true",
+    requireTLS: process.env.NODE_ENV === "production",
     pool: true,
     maxConnections: Number(process.env.SMTP_MAX_CONNECTIONS || 3),
     maxMessages: Number(process.env.SMTP_MAX_MESSAGES || 100),
@@ -37,7 +38,7 @@ function createTransporter() {
     greetingTimeout: Number(process.env.SMTP_GREETING_TIMEOUT || 15000),
     socketTimeout: Number(process.env.SMTP_SOCKET_TIMEOUT || 60000),
     tls: {
-      rejectUnauthorized: String(process.env.SMTP_TLS_REJECT_UNAUTHORIZED || "true") !== "false"
+      rejectUnauthorized: true
     },
     auth: {
       user: process.env.SMTP_USER,
@@ -247,7 +248,7 @@ async function sendOrderEmail(orderPayload) {
     .filter(Boolean);
 
   if (!ownerEmails.length) {
-    console.log("OWNER_EMAIL/ADMIN_EMAIL not set. Skipping owner email notification.");
+
     return;
   }
 
@@ -261,8 +262,8 @@ async function sendOrderEmail(orderPayload) {
   });
 
   if (!hasEmailConfig()) {
-    console.log("Email provider config missing. Email content below:");
-    console.log(lines.join("\n"));
+
+
     return;
   }
 
@@ -384,8 +385,8 @@ async function sendCustomerOrderEmail(orderPayload) {
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Customer order email not sent to ${customerEmail}.`);
-    console.log(lines.join("\n"));
+
+
     return;
   }
 
@@ -399,7 +400,7 @@ async function sendCustomerOrderEmail(orderPayload) {
   });
 }
 
-async function sendPasswordResetEmail({ toEmail, resetLink, tokenForDev }) {
+async function sendPasswordResetEmail({ toEmail, resetLink }) {
   const subject = "My Farms Password Reset";
   const text = [
     "You requested a password reset for your My Farms account.",
@@ -424,9 +425,9 @@ async function sendPasswordResetEmail({ toEmail, resetLink, tokenForDev }) {
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Password reset requested for ${toEmail}.`);
-    console.log(`Reset link: ${resetLink}`);
-    console.log(`Reset token (dev): ${tokenForDev}`);
+
+
+
     return;
   }
 
@@ -491,8 +492,8 @@ async function sendOrderStatusEmail({ toEmail, customerName, orderId, status, ca
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Status email not sent to ${toEmail}.`);
-    console.log(text);
+
+
     return;
   }
 
@@ -561,9 +562,9 @@ async function sendComplaintCreatedEmails({ complaintId, orderNumber, issue, cus
   });
 
   if (!hasEmailConfig()) {
-    console.log("Email provider config missing. Complaint emails not sent.");
+
     if (ownerEmail) console.log(`Owner email preview:\n${ownerText}`);
-    console.log(`Customer email preview (${customerEmail}):\n${customerText}`);
+
     return;
   }
 
@@ -626,8 +627,8 @@ async function sendComplaintClosedEmail({ toEmail, customerName, complaintId, or
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Complaint closed email not sent to ${toEmail}.`);
-    console.log(text);
+
+
     return;
   }
 
@@ -665,7 +666,7 @@ async function sendWelcomeEmail({ toEmail, customerName }) {
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Welcome email not sent to ${toEmail}.`);
+
     return;
   }
 
@@ -713,7 +714,7 @@ async function sendEmailVerificationEmail({ toEmail, customerName, verificationC
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Verification email not sent to ${toEmail}. Code: ${verificationCode}`);
+
     return;
   }
 
@@ -727,7 +728,7 @@ async function sendEmailVerificationEmail({ toEmail, customerName, verificationC
   });
 }
 
-async function sendAdministrativeEmployeeWelcomeEmail({ toEmail, employeeName, role, temporaryPassword }) {
+async function sendAdministrativeEmployeeWelcomeEmail({ toEmail, employeeName, role }) {
   if (!toEmail) return;
 
   const subject = "Welcome to My Farms Admin";
@@ -738,10 +739,9 @@ async function sendAdministrativeEmployeeWelcomeEmail({ toEmail, employeeName, r
     "",
     `Role: ${role || "Administrative Employee"}`,
     `User ID: ${toEmail}`,
-    `Temporary Password: ${temporaryPassword}`,
     "",
     "Do not share these credentials with anyone. This information is confidential.",
-    "After logging in, please update your password from the admin portal.",
+    "Contact your administrator for your initial sign-in details.",
     "",
     "My Farms Team"
   ].join("\n");
@@ -752,7 +752,6 @@ async function sendAdministrativeEmployeeWelcomeEmail({ toEmail, employeeName, r
       <div style="border:1px solid #e8eedf;border-radius:10px;padding:14px;background:#fcfef9;">
         <p style="margin:0 0 8px 0;"><strong>Role:</strong> ${escapeHtml(role || "Administrative Employee")}</p>
         <p style="margin:0 0 8px 0;"><strong>User ID:</strong> ${escapeHtml(toEmail)}</p>
-        <p style="margin:0;"><strong>Temporary Password:</strong> ${escapeHtml(temporaryPassword)}</p>
       </div>
       <div style="margin-top:14px;border:1px solid #f0d7b8;border-radius:10px;padding:14px;background:#fff8ef;">
         <p style="margin:0;color:#4d321b;"><strong>Confidential:</strong> Do not share these credentials with anyone. Update your password after logging in.</p>
@@ -762,8 +761,8 @@ async function sendAdministrativeEmployeeWelcomeEmail({ toEmail, employeeName, r
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Employee welcome email not sent to ${toEmail}.`);
-    console.log(text);
+
+
     return;
   }
 
@@ -810,8 +809,8 @@ async function sendDeliveryAssignmentEmail({ toEmail, employeeName, orderId, cus
   });
 
   if (!hasEmailConfig()) {
-    console.log(`Email provider config missing. Delivery assignment email not sent to ${toEmail}.`);
-    console.log(text);
+
+
     return;
   }
 

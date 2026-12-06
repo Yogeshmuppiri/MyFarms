@@ -113,7 +113,6 @@ const els = {
 };
 
 const API_BASE = "";
-const adminConfig = window.MyFarmsAdminConfig || {};
 
 let adminProducts = [];
 let adminEmployees = [];
@@ -121,7 +120,7 @@ let adminOrders = [];
 let deliveryAgents = [];
 let myDeliveries = [];
 let currentAdmin = null;
-let permissionsCatalog = adminConfig.permissions || [];
+let permissionsCatalog = [];
 let isAdminLoginSubmitting = false;
 let isAdminPasswordSubmitting = false;
 let isEmployeeSubmitting = false;
@@ -181,6 +180,7 @@ async function api(path, options = {}) {
 function resolveAssetUrl(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
+  if (/^\/api\/(?:admin\/employees|complaints)\/[a-f0-9]{24}\/(?:photo|proof)$/.test(raw)) return raw;
   if (/^https?:\/\//i.test(raw)) return raw;
   return `/resources/${encodeURIComponent(raw)}`;
 }
@@ -202,7 +202,7 @@ function toast(msg, options = {}) {
   if (persistent) {
     els.toast.innerHTML = `
       <div class="toast-row">
-        <span>${msg}</span>
+        <span>${escapeHtml(msg)}</span>
         <button type="button" class="toast-close" aria-label="Close notification">x</button>
       </div>
     `;
@@ -220,7 +220,7 @@ function setButtonLoading(button, loading, loadingText = "Please wait...") {
   if (loading) {
     button.dataset.originalText = button.innerHTML;
     button.disabled = true;
-    button.innerHTML = `<span class="btn-loading"><span class="spinner"></span>${loadingText}</span>`;
+    button.innerHTML = `<span class="btn-loading"><span class="spinner"></span>${escapeHtml(loadingText)}</span>`;
   } else {
     button.disabled = false;
     if (button.dataset.originalText) button.innerHTML = button.dataset.originalText;
@@ -241,6 +241,9 @@ function hasAnyPermission(permissions) {
 }
 
 function applyPermissionVisibility() {
+  document.querySelectorAll("[data-owner-only]").forEach((section) => {
+    section.classList.toggle("hidden", !currentAdmin?.isOwner);
+  });
   document.querySelectorAll("[data-permission]").forEach((section) => {
     const permission = section.dataset.permission;
     section.classList.toggle("hidden", !hasPermission(permission));
@@ -295,12 +298,8 @@ function updateAdminGroupNavigation() {
 }
 
 function availablePermissionsForRole(role) {
-  return permissionsCatalog.filter((permission) => {
-    if (typeof adminConfig.isPermissionAllowedForRole === "function") {
-      return adminConfig.isPermissionAllowedForRole(permission.key, role);
-    }
-    return true;
-  });
+  const selectedRole = String(role || "").trim();
+  return permissionsCatalog.filter(({ allowedRoles }) => !allowedRoles || allowedRoles.includes(selectedRole));
 }
 
 function renderPermissionCheckboxes(container, selectedPermissions = [], prefix = "perm") {
@@ -312,8 +311,8 @@ function renderPermissionCheckboxes(container, selectedPermissions = [], prefix 
     .map(
       (permission) => `
         <label>
-          <input type="checkbox" value="${permission.key}" id="${prefix}-${permission.key}" ${selected.has(permission.key) ? "checked" : ""} />
-          <span>${permission.label}</span>
+          <input type="checkbox" value="${escapeHtml(permission.key)}" id="${escapeHtml(prefix)}-${escapeHtml(permission.key)}" ${selected.has(permission.key) ? "checked" : ""} />
+          <span>${escapeHtml(permission.label)}</span>
         </label>
       `
     )
@@ -326,8 +325,9 @@ function getCheckedPermissions(container) {
 }
 
 function loadOrderAlerts() {
+  localStorage.removeItem("myfarms_admin_order_alerts");
   try {
-    const raw = localStorage.getItem("myfarms_admin_order_alerts");
+    const raw = sessionStorage.getItem("myfarms_admin_order_alerts");
     const parsed = raw ? JSON.parse(raw) : [];
     orderAlerts = Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -336,7 +336,7 @@ function loadOrderAlerts() {
 }
 
 function saveOrderAlerts() {
-  localStorage.setItem("myfarms_admin_order_alerts", JSON.stringify(orderAlerts));
+  sessionStorage.setItem("myfarms_admin_order_alerts", JSON.stringify(orderAlerts));
 }
 
 function renderOrderAlerts() {
@@ -352,10 +352,10 @@ function renderOrderAlerts() {
       <article class="item order-alert">
         <div class="row" style="justify-content:space-between;">
           <strong>New Order #${String(a.orderId || "").slice(-6).toUpperCase()}</strong>
-          <button type="button" class="alert-close" data-alert-id="${a.orderId}">Close</button>
+          <button type="button" class="alert-close" data-alert-id="${escapeHtml(a.orderId)}">Close</button>
         </div>
         <div class="meta">${new Date(a.createdAt).toLocaleString()}</div>
-        <div class="meta">Customer: ${a.customerName || "N/A"} | Payment: ${a.paymentMethod || "N/A"}</div>
+        <div class="meta">Customer: ${escapeHtml(a.customerName || "N/A")} | Payment: ${escapeHtml(a.paymentMethod || "N/A")}</div>
         <div class="meta">Total: Rs.${Number(a.totalAmount || 0).toFixed(2)}</div>
       </article>
     `
@@ -427,7 +427,7 @@ function setupPanelAccordion() {
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "card-toggle";
-    toggle.innerHTML = `<span>${title}</span><span class="card-toggle-icon">+</span>`;
+    toggle.innerHTML = `<span>${escapeHtml(title)}</span><span class="card-toggle-icon">+</span>`;
     section.insertBefore(toggle, body);
 
     section.classList.toggle("expanded", idx === 0);
@@ -443,7 +443,7 @@ function setupPanelAccordion() {
   nav.className = "admin-group-nav";
   nav.setAttribute("aria-label", "Admin tool groups");
   nav.innerHTML = ADMIN_NAV_GROUPS.map(
-    (group) => `<button type="button" data-admin-group="${group.key}">${group.label}</button>`
+    (group) => `<button type="button" data-admin-group="${escapeHtml(group.key)}">${escapeHtml(group.label)}</button>`
   ).join("");
   els.panelCard.insertBefore(nav, els.panelCard.firstChild);
   nav.querySelectorAll("button[data-admin-group]").forEach((btn) => {
@@ -509,7 +509,7 @@ function renderTrendChart(points) {
   const dots = coords
     .map(
       (c) =>
-        `<circle cx="${c.x}" cy="${c.y}" r="3.5" fill="#2f6b3f"><title>${c.date}: ${c.orders} orders</title></circle>`
+        `<circle cx="${escapeHtml(c.x)}" cy="${escapeHtml(c.y)}" r="3.5" fill="#2f6b3f"><title>${escapeHtml(c.date)}: ${escapeHtml(c.orders)} orders</title></circle>`
     )
     .join("");
 
@@ -535,7 +535,7 @@ function renderTrendChart(points) {
     .filter((_, i) => i % xTickStep === 0 || i === coords.length - 1)
     .map((c) => {
       const label = c.date.slice(5);
-      return `<text x="${c.x}" y="${height - 12}" text-anchor="middle" font-size="10" fill="#4e6453">${label}</text>`;
+      return `<text x="${escapeHtml(c.x)}" y="${height - 12}" text-anchor="middle" font-size="10" fill="#4e6453">${escapeHtml(label)}</text>`;
     })
     .join("");
 
@@ -551,11 +551,15 @@ function renderTrendChart(points) {
       <text x="${width / 2}" y="${height - 2}" text-anchor="middle" font-size="11" fill="#39543f">Time (Date)</text>
       <text x="12" y="${height / 2}" text-anchor="middle" font-size="11" fill="#39543f" transform="rotate(-90 12 ${height / 2})">Orders</text>
     </svg>
-    <div class="meta">Range: ${firstDate} to ${lastDate} | Total Orders: ${totalOrders}</div>
+    <div class="meta">Range: ${escapeHtml(firstDate)} to ${escapeHtml(lastDate)} | Total Orders: ${escapeHtml(totalOrders)}</div>
   `;
 }
 
 function setAdminUI(isAdmin) {
+  if (!isAdmin) {
+    orderAlerts = [];
+    sessionStorage.removeItem("myfarms_admin_order_alerts");
+  }
   if (!isAdmin && orderPollTimer) {
     clearInterval(orderPollTimer);
     orderPollTimer = null;
@@ -575,7 +579,7 @@ function setAdminUI(isAdmin) {
     renderOrderAlerts();
   }
   els.adminActions.innerHTML = isAdmin
-    ? `<div class="row"><span class="meta">${currentAdmin?.name || currentAdmin?.email || "Admin"}${currentAdmin?.role ? ` | ${currentAdmin.role}` : ""}</span><button id="logoutBtn" type="button">Logout</button></div>`
+    ? `<div class="row"><span class="meta">${escapeHtml(currentAdmin?.name || currentAdmin?.email || "Admin")}${currentAdmin?.role ? ` | ${escapeHtml(currentAdmin.role)}` : ""}</span><button id="logoutBtn" type="button">Logout</button></div>`
     : '<a href="/" style="color:#2f6b3f;text-decoration:none;font-weight:700;">Back to Store</a>';
 
   const logoutBtn = document.getElementById("logoutBtn");
@@ -658,16 +662,16 @@ async function renderDashboard() {
   const data = await api(`/api/admin/dashboard${buildDashboardQuery()}`);
   els.kpiWrap.innerHTML = `
     <div class="kpi"><div class="meta">Today's Sales</div><strong>Rs.${Number(data.kpis.todaySales || 0).toFixed(2)}</strong></div>
-    <div class="kpi"><div class="meta">Total Orders</div><strong>${data.kpis.totalOrders || 0}</strong></div>
+    <div class="kpi"><div class="meta">Total Orders</div><strong>${escapeHtml(data.kpis.totalOrders || 0)}</strong></div>
     <div class="kpi"><div class="meta">Total Sales</div><strong>Rs.${Number(data.kpis.totalSales || 0).toFixed(2)}</strong></div>
-    <div class="kpi"><div class="meta">Low Stock Items</div><strong>${data.kpis.lowStockCount || 0}</strong></div>
+    <div class="kpi"><div class="meta">Low Stock Items</div><strong>${escapeHtml(data.kpis.lowStockCount || 0)}</strong></div>
   `;
   els.topProducts.innerHTML = (data.topProducts || []).length
-    ? data.topProducts.map((p) => `<div class="item"><strong>${p.name}</strong><span>Sold: ${p.soldQty}</span></div>`).join("")
+    ? data.topProducts.map((p) => `<div class="item"><strong>${escapeHtml(p.name)}</strong><span>Sold: ${escapeHtml(p.soldQty)}</span></div>`).join("")
     : '<div class="meta">No data</div>';
   els.lowStockList.innerHTML = (data.lowStockProducts || []).length
     ? data.lowStockProducts
-      .map((p) => `<div class="item"><strong>${p.name}</strong><span>${p.category} | Stock: ${p.stock}</span></div>`)
+      .map((p) => `<div class="item"><strong>${escapeHtml(p.name)}</strong><span>${escapeHtml(p.category)} | Stock: ${escapeHtml(p.stock)}</span></div>`)
       .join("")
     : '<div class="meta">No low stock products</div>';
   renderTrendChart(data.orderTrend || []);
@@ -689,31 +693,31 @@ async function renderOrders() {
       <article class="order">
         <div class="row" style="justify-content:space-between;">
           <strong>Order #${o.id.slice(-6).toUpperCase()}</strong>
-          <span class="tag">${statusLabel(o.status)}</span>
+          <span class="tag">${escapeHtml(statusLabel(o.status))}</span>
         </div>
         <div class="meta">${new Date(o.createdAt).toLocaleString()}</div>
         ${o.modifiedAt ? `<div class="meta"><span class="tag">Modified</span> ${new Date(o.modifiedAt).toLocaleString()}</div>` : ""}
-        <div class="meta">Customer: ${o.customerName} | ${o.customerEmail} | ${o.customerPhone}</div>
-        <div class="meta">Payment: ${o.paymentMethod} | Total: Rs.${Number(o.totalAmount).toFixed(2)}</div>
-        <div class="meta">Address: ${o.deliveryAddress}</div>
+        <div class="meta">Customer: ${escapeHtml(o.customerName)} | ${escapeHtml(o.customerEmail)} | ${escapeHtml(o.customerPhone)}</div>
+        <div class="meta">Payment: ${escapeHtml(o.paymentMethod)} | Total: Rs.${Number(o.totalAmount).toFixed(2)}</div>
+        <div class="meta">Address: ${escapeHtml(o.deliveryAddress)}</div>
         ${o.delivery && o.delivery.employee ? `
           <div class="meta">
             Delivered By / Assigned To:
-            <button type="button" class="link-button" data-delivery-info="${o.id}">${o.delivery.employee.name}</button>
+            <button type="button" class="link-button" data-delivery-info="${escapeHtml(o.id)}">${escapeHtml(o.delivery.employee.name)}</button>
             ${o.delivery.acceptedAt ? "| Accepted" : "| Waiting for acceptance"}
           </div>
         ` : '<div class="meta">Delivered By / Assigned To: Not assigned</div>'}
         <div class="meta">Items: ${o.items
-          .map((it) => `${it.productName}${it.variantName ? ` (${it.variantName})` : ""} x ${it.quantity}`)
+          .map((it) => `${escapeHtml(it.productName)}${it.variantName ? ` (${escapeHtml(it.variantName)})` : ""} x ${escapeHtml(it.quantity)}`)
           .join(", ")}</div>
-        ${o.cancelNote ? `<div class="meta"><strong>Cancel Reason:</strong> ${o.cancelNote}</div>` : ""}
+        ${o.cancelNote ? `<div class="meta"><strong>Cancel Reason:</strong> ${escapeHtml(o.cancelNote)}</div>` : ""}
         <div class="row" style="margin-top:0.5rem;">
           ${o.paymentMethod === "PICKUP"
-          ? `<button type="button" data-id="${o.id}" data-status="ORDER_READY_FOR_PICKUP">Order Ready for Pickup</button>`
-          : `<button type="button" data-id="${o.id}" data-status="OUT_FOR_DELIVERY">Set Out for Delivery</button>`
+          ? `<button type="button" data-id="${escapeHtml(o.id)}" data-status="ORDER_READY_FOR_PICKUP">Order Ready for Pickup</button>`
+          : `<button type="button" data-id="${escapeHtml(o.id)}" data-status="OUT_FOR_DELIVERY">Set Out for Delivery</button>`
         }
-          <button type="button" data-id="${o.id}" data-status="CANCELED">Cancel Order</button>
-          <button type="button" data-id="${o.id}" data-status="DELIVERED">Set Delivered</button>
+          <button type="button" data-id="${escapeHtml(o.id)}" data-status="CANCELED">Cancel Order</button>
+          <button type="button" data-id="${escapeHtml(o.id)}" data-status="DELIVERED">Set Delivered</button>
         </div>
       </article>
     `
@@ -775,13 +779,13 @@ function populateDeliveryAssignmentSelects() {
 
   els.deliveryOrderSelect.innerHTML = assignableOrders.length
     ? assignableOrders
-      .map((order) => `<option value="${order.id}">#${order.id.slice(-6).toUpperCase()} | ${order.customerName} | ${statusLabel(order.status)}</option>`)
+      .map((order) => `<option value="${escapeHtml(order.id)}">#${order.id.slice(-6).toUpperCase()} | ${escapeHtml(order.customerName)} | ${escapeHtml(statusLabel(order.status))}</option>`)
       .join("")
     : '<option value="">No assignable orders</option>';
 
   els.deliveryAgentSelect.innerHTML = deliveryAgents.length
     ? deliveryAgents
-      .map((agent) => `<option value="${agent.id}">${agent.name} (${agent.role}) - ${agent.activeDeliveries || 0} active</option>`)
+      .map((agent) => `<option value="${escapeHtml(agent.id)}">${escapeHtml(agent.name)} (${escapeHtml(agent.role)}) - ${escapeHtml(agent.activeDeliveries || 0)} active</option>`)
       .join("")
     : '<option value="">No delivery agents</option>';
 
@@ -803,11 +807,11 @@ function renderUnassignedDeliveries() {
         <article class="item compact-order">
           <div class="row" style="justify-content:space-between;">
             <strong>#${order.id.slice(-6).toUpperCase()}</strong>
-            <span class="tag">${statusLabel(order.status)}</span>
+            <span class="tag">${escapeHtml(statusLabel(order.status))}</span>
           </div>
-          <div class="meta">${order.customerName} | ${order.customerPhone}</div>
+          <div class="meta">${escapeHtml(order.customerName)} | ${escapeHtml(order.customerPhone)}</div>
           <div class="meta">Total: Rs.${Number(order.totalAmount || 0).toFixed(2)} | ${new Date(order.createdAt).toLocaleString()}</div>
-          <button type="button" data-select-unassigned="${order.id}">Select for Assignment</button>
+          <button type="button" data-select-unassigned="${escapeHtml(order.id)}">Select for Assignment</button>
         </article>
       `
     )
@@ -831,11 +835,11 @@ async function refreshDeliveryAgents() {
           (agent) => `
           <div class="item">
             <div class="delivery-agent-card">
-              ${agent.employeePhotoPath ? `<img class="employee-photo" src="${resolveAssetUrl(agent.employeePhotoPath)}" alt="${agent.name}" />` : ""}
+              ${agent.employeePhotoPath ? `<img class="employee-photo" src="${escapeHtml(resolveAssetUrl(agent.employeePhotoPath))}" alt="${escapeHtml(agent.name)}" />` : ""}
               <div>
-                <strong>${agent.name}</strong>
-                <div class="meta">${agent.phoneNumber}</div>
-                <div class="meta">Active deliveries: ${agent.activeDeliveries || 0}</div>
+                <strong>${escapeHtml(agent.name)}</strong>
+                <div class="meta">${escapeHtml(agent.phoneNumber)}</div>
+                <div class="meta">Active deliveries: ${escapeHtml(agent.activeDeliveries || 0)}</div>
                 <span class="tag">${agent.active ? "Active" : "Inactive"}</span>
               </div>
             </div>
@@ -866,21 +870,21 @@ async function renderMyDeliveries() {
       <article class="order">
         <div class="row" style="justify-content:space-between;">
           <strong>Order #${delivery.id.slice(-6).toUpperCase()}</strong>
-          <span class="tag">${statusLabel(delivery.status)}</span>
+          <span class="tag">${escapeHtml(statusLabel(delivery.status))}</span>
         </div>
-        <div class="meta">Assigned By: ${delivery.deliveryAssignedBy || "Admin"} | ${delivery.deliveryAssignedAt ? new Date(delivery.deliveryAssignedAt).toLocaleString() : "N/A"}</div>
-        <div class="meta">Customer: ${delivery.customerName} | ${delivery.customerPhone}</div>
-        <div class="meta">Payment: ${delivery.paymentMethod} | Total: Rs.${Number(delivery.totalAmount || 0).toFixed(2)}</div>
-        <div class="meta">Address: ${delivery.deliveryAddress}</div>
+        <div class="meta">Assigned By: ${escapeHtml(delivery.deliveryAssignedBy || "Admin")} | ${delivery.deliveryAssignedAt ? new Date(delivery.deliveryAssignedAt).toLocaleString() : "N/A"}</div>
+        <div class="meta">Customer: ${escapeHtml(delivery.customerName)} | ${escapeHtml(delivery.customerPhone)}</div>
+        <div class="meta">Payment: ${escapeHtml(delivery.paymentMethod)} | Total: Rs.${Number(delivery.totalAmount || 0).toFixed(2)}</div>
+        <div class="meta">Address: ${escapeHtml(delivery.deliveryAddress)}</div>
         <div class="meta">Items: ${(delivery.items || [])
-          .map((item) => `${item.productName}${item.variantName ? ` (${item.variantName})` : ""} x ${item.quantity}`)
+          .map((item) => `${escapeHtml(item.productName)}${item.variantName ? ` (${escapeHtml(item.variantName)})` : ""} x ${escapeHtml(item.quantity)}`)
           .join(", ")}</div>
         <div class="row" style="margin-top:0.5rem;">
-          ${!delivery.deliveryAcceptedAt && !isClosed ? `<button type="button" data-action="accept-delivery" data-id="${delivery.id}">Accept Delivery</button>` : ""}
+          ${!delivery.deliveryAcceptedAt && !isClosed ? `<button type="button" data-action="accept-delivery" data-id="${escapeHtml(delivery.id)}">Accept Delivery</button>` : ""}
           ${delivery.deliveryAcceptedAt && !isClosed ? `
-            <button type="button" data-action="delivery-out" data-id="${delivery.id}">Out for Delivery</button>
-            <button type="button" data-action="delivery-cancel" data-id="${delivery.id}">Cancel Delivery</button>
-            <button type="button" data-action="delivery-delivered" data-id="${delivery.id}">Delivered</button>
+            <button type="button" data-action="delivery-out" data-id="${escapeHtml(delivery.id)}">Out for Delivery</button>
+            <button type="button" data-action="delivery-cancel" data-id="${escapeHtml(delivery.id)}">Cancel Delivery</button>
+            <button type="button" data-action="delivery-delivered" data-id="${escapeHtml(delivery.id)}">Delivered</button>
           ` : ""}
         </div>
       </article>
@@ -981,26 +985,26 @@ async function renderComplaints() {
       (c) => `
       <article class="order">
         <div class="row" style="justify-content:space-between;">
-          <strong>Ticket #${c.ticketNumber}</strong>
-          <span class="tag">${c.status}</span>
+          <strong>Ticket #${escapeHtml(c.ticketNumber)}</strong>
+          <span class="tag">${escapeHtml(c.status)}</span>
         </div>
-        <div class="meta">${new Date(c.createdAt).toLocaleString()} | Order ${c.orderNumber}</div>
-        <div class="meta">Customer: ${c.customerName} | ${c.customerEmail}</div>
-        <div class="meta"><strong>Issue:</strong> ${c.issue}</div>
-        ${c.proofImagePath ? `<div class="meta"><a href="${resolveAssetUrl(c.proofImagePath)}" target="_blank" rel="noreferrer">View Proof Photo</a></div>` : ""}
+        <div class="meta">${new Date(c.createdAt).toLocaleString()} | Order ${escapeHtml(c.orderNumber)}</div>
+        <div class="meta">Customer: ${escapeHtml(c.customerName)} | ${escapeHtml(c.customerEmail)}</div>
+        <div class="meta"><strong>Issue:</strong> ${escapeHtml(c.issue)}</div>
+        ${c.proofImagePath ? `<div class="meta"><a href="${escapeHtml(resolveAssetUrl(c.proofImagePath))}" target="_blank" rel="noreferrer">View Proof Photo</a></div>` : ""}
         <div class="meta"><strong>Timeline:</strong> ${(c.timeline || [])
-          .map((t) => `${t.label} (${new Date(t.at).toLocaleString()})`)
+          .map((t) => `${escapeHtml(t.label)} (${new Date(t.at).toLocaleString()})`)
           .join(" -> ")}</div>
-        ${c.adminReply ? `<div class="meta"><strong>Last Reply:</strong> ${c.adminReply}</div>` : ""}
+        ${c.adminReply ? `<div class="meta"><strong>Last Reply:</strong> ${escapeHtml(c.adminReply)}</div>` : ""}
         ${c.closedAt ? `<div class="meta"><strong>Closed:</strong> ${new Date(c.closedAt).toLocaleString()}</div>` : ""}
         <div class="field" style="margin-top:0.5rem;">
           <label>Reply Message</label>
-          <textarea id="reply-${c.id}" rows="3" placeholder="Type support reply to customer..."></textarea>
+          <textarea id="reply-${escapeHtml(c.id)}" rows="3" placeholder="Type support reply to customer..."></textarea>
         </div>
         <div class="row">
-          <button type="button" data-action="send-reply" data-id="${c.id}">Send Reply</button>
-          <button type="button" data-action="send-reply-close" data-id="${c.id}">Reply + Close</button>
-          ${c.status === "OPEN" ? `<button type="button" data-action="close-only" data-id="${c.id}">Close Ticket</button>` : ""}
+          <button type="button" data-action="send-reply" data-id="${escapeHtml(c.id)}">Send Reply</button>
+          <button type="button" data-action="send-reply-close" data-id="${escapeHtml(c.id)}">Reply + Close</button>
+          ${c.status === "OPEN" ? `<button type="button" data-action="close-only" data-id="${escapeHtml(c.id)}">Close Ticket</button>` : ""}
         </div>
       </article>
     `
@@ -1051,19 +1055,19 @@ async function renderPromos() {
       (p) => `
       <div class="item">
         <div>
-          <strong>${p.code}</strong>
-          <div class="meta">${p.discountPercent}% off | Min Rs.${p.minOrderValue} | Uses ${p.usedCount}/${p.maxUses} | Expires ${new Date(
+          <strong>${escapeHtml(p.code)}</strong>
+          <div class="meta">${escapeHtml(p.discountPercent)}% off | Min Rs.${escapeHtml(p.minOrderValue)} | Uses ${escapeHtml(p.usedCount)}/${escapeHtml(p.maxUses)} | Expires ${new Date(
             p.expiresAt
           ).toLocaleDateString()} | ${p.showOnHomepage ? "Live on homepage" : "Hidden from homepage"}</div>
         </div>
         <div class="row">
-          <button type="button" data-action="toggle-promo" data-id="${p.id}" data-active="${p.active}">
+          <button type="button" data-action="toggle-promo" data-id="${escapeHtml(p.id)}" data-active="${escapeHtml(p.active)}">
             ${p.active ? "Deactivate" : "Activate"}
           </button>
-          <button type="button" data-action="toggle-promo-live" data-id="${p.id}" data-live="${p.showOnHomepage}">
+          <button type="button" data-action="toggle-promo-live" data-id="${escapeHtml(p.id)}" data-live="${escapeHtml(p.showOnHomepage)}">
             ${p.showOnHomepage ? "Hide From Live" : "Show Live"}
           </button>
-          <button type="button" data-action="delete-promo" data-id="${p.id}">Delete</button>
+          <button type="button" data-action="delete-promo" data-id="${escapeHtml(p.id)}">Delete</button>
         </div>
       </div>
     `
@@ -1114,7 +1118,7 @@ function getSelectedStockProduct() {
 function populateProductSelects() {
   const prevManage = els.manageProductSelect.value;
   const prevStock = els.stockProductSelect.value;
-  const options = adminProducts.map((p) => `<option value="${p.id}">${p.name} (${p.category})</option>`).join("");
+  const options = adminProducts.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.category)})</option>`).join("");
   els.manageProductSelect.innerHTML = options;
   els.stockProductSelect.innerHTML = options;
 
@@ -1143,11 +1147,11 @@ function renderSelectedProduct() {
       .map(
         (v) => `
           <div class="variant-row">
-            <input type="text" value="${v.name}" data-field="name" data-variant-id="${v.id}" />
-            <input type="number" min="1" step="0.01" value="${Number(v.price)}" data-field="price" data-variant-id="${v.id}" />
-            <input type="number" min="0" step="1" value="${Number(v.stock || 0)}" data-field="stock" data-variant-id="${v.id}" />
-            <button type="button" data-action="save-variant" data-variant-id="${v.id}">Save</button>
-            <button type="button" data-action="remove-variant" data-variant-id="${v.id}">Remove</button>
+            <input type="text" value="${escapeHtml(v.name)}" data-field="name" data-variant-id="${escapeHtml(v.id)}" />
+            <input type="number" min="1" step="0.01" value="${Number(v.price)}" data-field="price" data-variant-id="${escapeHtml(v.id)}" />
+            <input type="number" min="0" step="1" value="${Number(v.stock || 0)}" data-field="stock" data-variant-id="${escapeHtml(v.id)}" />
+            <button type="button" data-action="save-variant" data-variant-id="${escapeHtml(v.id)}">Save</button>
+            <button type="button" data-action="remove-variant" data-variant-id="${escapeHtml(v.id)}">Remove</button>
           </div>
         `
       )
@@ -1214,8 +1218,8 @@ function renderStockControl() {
       .map(
         (v) => `
         <div class="row">
-          <label style="min-width: 170px;">${v.name}</label>
-          <input type="number" min="0" step="1" data-variant-id="${v.id}" value="${Number(v.stock || 0)}" />
+          <label style="min-width: 170px;">${escapeHtml(v.name)}</label>
+          <input type="number" min="0" step="1" data-variant-id="${escapeHtml(v.id)}" value="${Number(v.stock || 0)}" />
         </div>
       `
       )
@@ -1239,8 +1243,8 @@ function renderOutOfStockList() {
     .map(
       (p) => `
       <div class="item">
-        <strong>${p.name}</strong>
-        <div class="meta">${p.category} | Stock: ${p.stock} | Flag: ${p.forceOutOfStock ? "Manual" : "Auto by stock"}</div>
+        <strong>${escapeHtml(p.name)}</strong>
+        <div class="meta">${escapeHtml(p.category)} | Stock: ${escapeHtml(p.stock)} | Flag: ${p.forceOutOfStock ? "Manual" : "Auto by stock"}</div>
       </div>
     `
     )
@@ -1262,10 +1266,10 @@ async function renderInventoryAlerts() {
       (alert) => `
         <article class="order">
           <div class="row" style="justify-content:space-between;">
-            <strong>${alert.productName}${alert.variantName ? ` (${alert.variantName})` : ""}</strong>
-            <span class="tag">${alert.reason}</span>
+            <strong>${escapeHtml(alert.productName)}${alert.variantName ? ` (${escapeHtml(alert.variantName)})` : ""}</strong>
+            <span class="tag">${escapeHtml(alert.reason)}</span>
           </div>
-          <div class="meta">${alert.category} | Stock: ${alert.stock} ${alert.unit || ""} | Threshold: ${alert.threshold}</div>
+          <div class="meta">${escapeHtml(alert.category)} | Stock: ${escapeHtml(alert.stock)} ${escapeHtml(alert.unit || "")} | Threshold: ${escapeHtml(alert.threshold)}</div>
         </article>
       `
     )
@@ -1278,10 +1282,10 @@ async function renderDeliverySupervisorDashboard() {
   const kpis = data.kpis || {};
   if (els.deliverySupervisorKpis) {
     els.deliverySupervisorKpis.innerHTML = `
-      <div class="kpi"><div class="meta">Unassigned</div><strong>${kpis.unassigned || 0}</strong></div>
-      <div class="kpi"><div class="meta">Active Deliveries</div><strong>${kpis.activeDeliveries || 0}</strong></div>
-      <div class="kpi"><div class="meta">Late Deliveries</div><strong>${kpis.lateDeliveries || 0}</strong></div>
-      <div class="kpi"><div class="meta">Delivered Today</div><strong>${kpis.deliveredToday || 0}</strong></div>
+      <div class="kpi"><div class="meta">Unassigned</div><strong>${escapeHtml(kpis.unassigned || 0)}</strong></div>
+      <div class="kpi"><div class="meta">Active Deliveries</div><strong>${escapeHtml(kpis.activeDeliveries || 0)}</strong></div>
+      <div class="kpi"><div class="meta">Late Deliveries</div><strong>${escapeHtml(kpis.lateDeliveries || 0)}</strong></div>
+      <div class="kpi"><div class="meta">Delivered Today</div><strong>${escapeHtml(kpis.deliveredToday || 0)}</strong></div>
     `;
   }
 
@@ -1293,12 +1297,12 @@ async function renderDeliverySupervisorDashboard() {
           (agent) => `
             <div class="item">
               <div class="delivery-agent-card">
-                ${agent.employeePhotoPath ? `<img class="employee-photo" src="${resolveAssetUrl(agent.employeePhotoPath)}" alt="${agent.name}" />` : ""}
+                ${agent.employeePhotoPath ? `<img class="employee-photo" src="${escapeHtml(resolveAssetUrl(agent.employeePhotoPath))}" alt="${escapeHtml(agent.name)}" />` : ""}
                 <div>
-                  <strong>${agent.name}</strong>
-                  <div class="meta">${agent.phoneNumber}</div>
-                  <div class="meta">Active: ${agent.activeDeliveries || 0} | Waiting: ${agent.waitingAcceptance || 0}</div>
-                  <div class="meta">Out: ${agent.outForDelivery || 0} | Late: ${agent.lateDeliveries || 0} | Delivered Today: ${agent.deliveredToday || 0}</div>
+                  <strong>${escapeHtml(agent.name)}</strong>
+                  <div class="meta">${escapeHtml(agent.phoneNumber)}</div>
+                  <div class="meta">Active: ${escapeHtml(agent.activeDeliveries || 0)} | Waiting: ${escapeHtml(agent.waitingAcceptance || 0)}</div>
+                  <div class="meta">Out: ${escapeHtml(agent.outForDelivery || 0)} | Late: ${escapeHtml(agent.lateDeliveries || 0)} | Delivered Today: ${escapeHtml(agent.deliveredToday || 0)}</div>
                 </div>
               </div>
             </div>
@@ -1315,9 +1319,9 @@ async function renderDeliverySupervisorDashboard() {
         .map(
           (order) => `
             <article class="item compact-order">
-              <strong>#${order.id.slice(-6).toUpperCase()} | ${order.customerName}</strong>
-              <div class="meta">${order.customerPhone} | ${statusLabel(order.status)} | Rs.${Number(order.totalAmount || 0).toFixed(2)}</div>
-              <div class="meta">${order.deliveryAddress}</div>
+              <strong>#${order.id.slice(-6).toUpperCase()} | ${escapeHtml(order.customerName)}</strong>
+              <div class="meta">${escapeHtml(order.customerPhone)} | ${escapeHtml(statusLabel(order.status))} | Rs.${Number(order.totalAmount || 0).toFixed(2)}</div>
+              <div class="meta">${escapeHtml(order.deliveryAddress)}</div>
             </article>
           `
         )
@@ -1333,10 +1337,10 @@ async function renderDeliverySupervisorDashboard() {
           (order) => `
             <article class="item compact-order">
               <div class="row" style="justify-content:space-between;">
-                <strong>#${order.id.slice(-6).toUpperCase()} | ${order.customerName}</strong>
+                <strong>#${order.id.slice(-6).toUpperCase()} | ${escapeHtml(order.customerName)}</strong>
                 <span class="tag">${order.isLate ? "Late" : statusLabel(order.status)}</span>
               </div>
-              <div class="meta">Agent: ${order.agent?.name || "N/A"} | ${order.agent?.phoneNumber || "N/A"}</div>
+              <div class="meta">Agent: ${escapeHtml(order.agent?.name || "N/A")} | ${escapeHtml(order.agent?.phoneNumber || "N/A")}</div>
               <div class="meta">Assigned: ${order.assignedAt ? new Date(order.assignedAt).toLocaleString() : "N/A"} | Accepted: ${order.acceptedAt ? new Date(order.acceptedAt).toLocaleString() : "No"}</div>
             </article>
           `
@@ -1352,9 +1356,9 @@ async function renderDeliverySupervisorDashboard() {
         .map(
           (order) => `
             <article class="item compact-order">
-              <strong>#${order.id.slice(-6).toUpperCase()} | ${order.customerName}</strong>
-              <div class="meta">Agent: ${order.agent?.name || "N/A"} | ${order.canceledAt ? new Date(order.canceledAt).toLocaleString() : "N/A"}</div>
-              <div class="meta">Reason: ${order.cancelNote}</div>
+              <strong>#${order.id.slice(-6).toUpperCase()} | ${escapeHtml(order.customerName)}</strong>
+              <div class="meta">Agent: ${escapeHtml(order.agent?.name || "N/A")} | ${order.canceledAt ? new Date(order.canceledAt).toLocaleString() : "N/A"}</div>
+              <div class="meta">Reason: ${escapeHtml(order.cancelNote)}</div>
             </article>
           `
         )
@@ -1372,7 +1376,7 @@ function populateEmployeeSelect() {
   if (!els.manageEmployeeSelect) return;
   const previous = els.manageEmployeeSelect.value;
   els.manageEmployeeSelect.innerHTML = adminEmployees
-    .map((employee) => `<option value="${employee.id}">${employee.name} (${employee.role})</option>`)
+    .map((employee) => `<option value="${escapeHtml(employee.id)}">${escapeHtml(employee.name)} (${escapeHtml(employee.role)})</option>`)
     .join("");
   if (!adminEmployees.length) return;
   els.manageEmployeeSelect.value = adminEmployees.some((employee) => employee.id === previous)
@@ -1411,11 +1415,11 @@ function renderEmployees() {
       <div class="item">
         <div class="row" style="justify-content:space-between;">
           <div class="row">
-            ${employee.employeePhotoPath ? `<img class="employee-photo" src="${resolveAssetUrl(employee.employeePhotoPath)}" alt="${employee.name}" />` : ""}
+            ${employee.employeePhotoPath ? `<img class="employee-photo" src="${escapeHtml(resolveAssetUrl(employee.employeePhotoPath))}" alt="${escapeHtml(employee.name)}" />` : ""}
             <div>
-              <strong>${employee.name}</strong>
-              <div class="meta">${employee.role} | ${employee.email} | ${employee.phoneNumber}</div>
-              <div class="meta">Aadhaar: **** **** ${employee.aadhaarLast4 || "----"} | ${employee.active ? "Active" : "Inactive"}</div>
+              <strong>${escapeHtml(employee.name)}</strong>
+              <div class="meta">${escapeHtml(employee.role)} | ${escapeHtml(employee.email)} | ${escapeHtml(employee.phoneNumber)}</div>
+              <div class="meta">Aadhaar: **** **** ${escapeHtml(employee.aadhaarLast4 || "----")} | ${employee.active ? "Active" : "Inactive"}</div>
               <div class="meta">Access: ${(employee.permissions || []).join(", ") || "None"}</div>
             </div>
           </div>

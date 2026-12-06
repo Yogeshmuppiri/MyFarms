@@ -1,4 +1,6 @@
 const mongoose = require("mongoose");
+const { production, mongoOptions } = require("./security");
+mongoose.set("transactionAsyncLocalStorage", true);
 const { products, variants } = require("./seedData");
 
 const userSchema = new mongoose.Schema(
@@ -7,6 +9,7 @@ const userSchema = new mongoose.Schema(
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     mobileNumber: { type: String, default: null },
     passwordHash: { type: String, required: true },
+    sessionVersion: { type: Number, default: 0 },
     isEmailVerified: { type: Boolean, default: true },
     emailVerificationCodeHash: { type: String, default: null },
     emailVerificationExpiresAt: { type: Date, default: null },
@@ -143,6 +146,7 @@ const administrativeEmployeeSchema = new mongoose.Schema(
     aadhaarLast4: { type: String, required: true },
     aadhaarHash: { type: String, required: true },
     passwordHash: { type: String, required: true },
+    sessionVersion: { type: Number, default: 0 },
     permissions: [{ type: String, required: true }],
     active: { type: Boolean, default: true }
   },
@@ -157,6 +161,13 @@ const WalletTransaction = mongoose.models.WalletTransaction || mongoose.model("W
 const Complaint = mongoose.models.Complaint || mongoose.model("Complaint", complaintSchema);
 const AdministrativeEmployee =
   mongoose.models.AdministrativeEmployee || mongoose.model("AdministrativeEmployee", administrativeEmployeeSchema);
+
+const privateImageSchema = new mongoose.Schema({
+  data: { type: Buffer, required: true },
+  contentType: { type: String, required: true },
+  expiresAt: { type: Date, expires: 0 }
+});
+const PrivateImage = mongoose.model("PrivateImage", privateImageSchema);
 
 async function seedProductsIfNeeded() {
   for (const p of products) {
@@ -180,7 +191,7 @@ async function seedProductsIfNeeded() {
 
 async function initDb() {
   const mongoUri = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/myfarms";
-  await mongoose.connect(mongoUri);
+  await mongoose.connect(mongoUri, mongoOptions);
   await seedProductsIfNeeded();
   await Product.updateMany({ stock: { $exists: false } }, { $set: { stock: 100 } });
   await Product.updateMany({ featured: { $exists: false } }, { $set: { featured: false } });
@@ -215,5 +226,6 @@ async function initDb() {
 
 module.exports = {
   initDb,
-  models: { User, Product, Order, PromoCode, WalletTransaction, Complaint, AdministrativeEmployee }
+  runOrderWrite: (write) => production ? mongoose.connection.transaction(write) : write(),
+  models: { User, Product, Order, PromoCode, WalletTransaction, Complaint, AdministrativeEmployee, PrivateImage }
 };

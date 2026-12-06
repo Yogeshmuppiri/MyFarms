@@ -198,6 +198,7 @@ export function scoreSpeechProductMatch(product, queryTokens, queryToken) {
 export function resolveAssetUrl(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
+  if (/^\/api\/complaints\/[a-f0-9]{24}\/proof$/.test(raw)) return withApiBase(raw);
   if (/^https?:\/\//i.test(raw)) return raw;
   return withApiBase(`/resources/${encodeURIComponent(raw)}`);
 }
