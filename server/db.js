@@ -92,6 +92,8 @@ const orderSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+orderSchema.index({ createdAt: 1, _id: 1 });
+
 const promoCodeSchema = new mongoose.Schema(
   {
     code: { type: String, required: true, unique: true, uppercase: true, trim: true },
@@ -169,6 +171,17 @@ const privateImageSchema = new mongoose.Schema({
 });
 const PrivateImage = mongoose.model("PrivateImage", privateImageSchema);
 
+const dailyOrderSummarySchema = new mongoose.Schema({
+  day: { type: String, required: true },
+  status: { type: String, default: "" },
+  orderCount: { type: Number, required: true },
+  amountPaise: { type: Number, required: true }
+}, { versionKey: false });
+dailyOrderSummarySchema.index({ day: 1, status: 1 }, { unique: true });
+const DailyOrderSummary = mongoose.model("DailyOrderSummary", dailyOrderSummarySchema);
+
+let supportsTransactions = false;
+
 async function seedProductsIfNeeded() {
   for (const p of products) {
     const payload = {
@@ -192,6 +205,9 @@ async function seedProductsIfNeeded() {
 async function initDb() {
   const mongoUri = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/myfarms";
   await mongoose.connect(mongoUri, mongoOptions);
+  const topology = await mongoose.connection.db.admin().command({ hello: 1 });
+  supportsTransactions = Boolean(topology.setName || topology.msg === "isdbgrid");
+  if (supportsTransactions) await DailyOrderSummary.createIndexes();
   await seedProductsIfNeeded();
   await Product.updateMany({ stock: { $exists: false } }, { $set: { stock: 100 } });
   await Product.updateMany({ featured: { $exists: false } }, { $set: { featured: false } });
@@ -227,5 +243,10 @@ async function initDb() {
 module.exports = {
   initDb,
   runOrderWrite: (write) => production ? mongoose.connection.transaction(write) : write(),
-  models: { User, Product, Order, PromoCode, WalletTransaction, Complaint, AdministrativeEmployee, PrivateImage }
+  supportsOrderHistoryTransactions: () => supportsTransactions,
+  runOrderHistoryTransaction: (work) => mongoose.connection.transaction(work, { readConcern: { level: "snapshot" } }),
+  models: {
+    User, Product, Order, PromoCode, WalletTransaction, Complaint, AdministrativeEmployee, PrivateImage,
+    DailyOrderSummary
+  }
 };

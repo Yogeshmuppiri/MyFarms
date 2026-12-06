@@ -174,10 +174,19 @@ Main collections:
 - `users`
 - `products`
 - `orders`
+- `dailyordersummaries`
 - `promocodes`
 - `wallettransactions`
 - `complaints`
 - `sessions`
+
+## Order retention and dashboard history
+
+Orders are retained for 90 days. Cleanup moves each expired batch into daily totals by UTC date and order status, then removes the source orders in the same MongoDB transaction. The summary stores order counts and amounts in paise with no customer details or original order IDs. Summary records have no automatic expiry. A standalone MongoDB server keeps expired orders because it cannot archive and delete them atomically.
+
+The dashboard combines recent orders and daily summaries for counts, sales amounts, and the order trend. Status and date filters apply to both sources. Canceled orders are excluded from dashboard counts, sales, trends, and top products. Top products use the item details from recent orders. Orders deleted before the summary was introduced are absent from the historical totals.
+
+Complaints and MongoDB complaint proof images are retained for 180 days.
 
 ## Deployment
 

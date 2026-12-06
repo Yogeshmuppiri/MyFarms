@@ -50,6 +50,7 @@
 
         <section class="card" data-permission="dashboard">
           <h2>Dashboard</h2>
+          <p class="meta">Order details are kept for 90 days. Complaints and proof images stored in MongoDB are kept for 180 days. Daily sales totals and order counts are kept without customer details.</p>
           <form id="dashboardFilterForm" class="grid-form">
             <label>Date From</label>
             <input id="dashboardDateFrom" type="date" />
@@ -61,7 +62,6 @@
               <option value="PLACED">Placed</option>
               <option value="OUT_FOR_DELIVERY">Out for Delivery</option>
               <option value="ORDER_READY_FOR_PICKUP">Order Ready for Pickup</option>
-              <option value="CANCELED">Canceled</option>
               <option value="DELIVERED">Delivered</option>
             </select>
             <label>Category</label>
@@ -71,7 +71,7 @@
           <div class="kpis" id="kpiWrap"></div>
           <div class="split">
             <div>
-              <h3>Top Products</h3>
+              <h3>Top Products from Recent Orders</h3>
               <div id="topProducts" class="stack"></div>
             </div>
             <div>

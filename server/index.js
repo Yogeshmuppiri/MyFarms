@@ -10,6 +10,7 @@ const multer = require("multer");
 const { v2: cloudinary } = require("cloudinary");
 const { initDb, runOrderWrite, models } = require("./db");
 const orderLogic = require("./orderLogic");
+const { archiveExpiredOrders, getOrderHistoryMetrics } = require("./orderHistory");
 const {
   ADMIN_PERMISSIONS,
   ADMIN_PERMISSION_KEYS,
@@ -59,8 +60,8 @@ const resourceDir = path.join(__dirname, "..", "src", "main", "resources");
 fs.mkdirSync(resourceDir, { recursive: true });
 const ALLOWED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const TAX_RATE = 0.05;
-const ORDER_RETENTION_DAYS = 60;
-const COMPLAINT_RETENTION_DAYS = 30;
+const ORDER_RETENTION_DAYS = 90;
+const COMPLAINT_RETENTION_DAYS = 180;
 const ORDER_MANAGE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const CUSTOMER_TRACK_DELIVERED_MS = 48 * 60 * 60 * 1000;
 const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_MS || 1000 * 60 * 10);
@@ -717,7 +718,7 @@ function isProductOutOfStock(product) {
 
 async function cleanupOldOrders() {
   const cutoff = new Date(Date.now() - ORDER_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-  await models.Order.deleteMany({ createdAt: { $lt: cutoff } });
+  await archiveExpiredOrders(cutoff);
 }
 
 async function cleanupOldComplaints() {
@@ -1945,47 +1946,24 @@ app.get("/api/promos/validate", async (req, res) => {
 
 app.get("/api/admin/dashboard", requireAdminPermission("dashboard"), async (req, res) => {
   const from = parseDateInput(req.query.dateFrom);
-  const to = parseDateInput(req.query.dateTo, true);
+  const to = parseDateInput(req.query.dateTo);
+  if (from) from.setUTCHours(0, 0, 0, 0);
+  if (to) to.setUTCHours(23, 59, 59, 999);
   const status = String(req.query.status || "").trim();
   const category = String(req.query.category || "").trim();
-
-  const orderQuery = {};
-  if (from || to) {
-    orderQuery.createdAt = {};
-    if (from) orderQuery.createdAt.$gte = from;
-    if (to) orderQuery.createdAt.$lte = to;
-  }
-  if (status) orderQuery.status = status;
-
-  const orders = await models.Order.find(orderQuery).lean();
-  const totalOrders = orders.length;
-  const totalSales = orders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
+  const { totalOrders, totalSales, orderTrend, topProducts } = await getOrderHistoryMetrics({ from, to, status });
 
   const startToday = new Date();
   startToday.setHours(0, 0, 0, 0);
   const endToday = new Date();
   endToday.setHours(23, 59, 59, 999);
-  const todaySalesOrders = await models.Order.find({ createdAt: { $gte: startToday, $lte: endToday } }).lean();
+  const todaySalesOrders = await models.Order.find({
+    createdAt: { $gte: startToday, $lte: endToday },
+    status: { $ne: "CANCELED" }
+  })
+    .select("totalAmount")
+    .lean();
   const todaySales = todaySalesOrders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
-
-  const topProductsRaw = await models.Order.aggregate([
-    { $match: orderQuery },
-    { $unwind: "$items" },
-    { $group: { _id: "$items.productName", soldQty: { $sum: "$items.quantity" } } },
-    { $sort: { soldQty: -1 } },
-    { $limit: 5 }
-  ]);
-
-  const orderTrendRaw = await models.Order.aggregate([
-    { $match: orderQuery },
-    {
-      $group: {
-        _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
-        orders: { $sum: 1 }
-      }
-    },
-    { $sort: { _id: 1 } }
-  ]);
 
   const baseProductQuery = category ? { category } : {};
   const allProducts = await models.Product.find(baseProductQuery).lean();
@@ -2006,8 +1984,8 @@ app.get("/api/admin/dashboard", requireAdminPermission("dashboard"), async (req,
       totalSales: Number(totalSales.toFixed(2)),
       lowStockCount: lowStockProducts.length
     },
-    topProducts: topProductsRaw.map((p) => ({ name: p._id, soldQty: p.soldQty })),
-    orderTrend: orderTrendRaw.map((r) => ({ date: r._id, orders: r.orders })),
+    topProducts: topProducts.map((p) => ({ name: p._id, soldQty: p.soldQty })),
+    orderTrend,
     lowStockProducts: lowStockProducts.map((p) => ({
       id: String(p._id),
       name: p.name,
@@ -3189,6 +3167,13 @@ app.use((err, _req, res, next) => {
 
 initDb()
   .then(async () => {
+    // Existing complaint proofs have expiry dates stored under the previous policy.
+    // Employee photos have no expiry and are excluded.
+    const proofExpiryFromUpload = { $add: [{ $toDate: "$_id" }, COMPLAINT_RETENTION_DAYS * 86400000] };
+    await models.PrivateImage.updateMany(
+      { expiresAt: { $type: "date" }, $expr: { $lt: ["$expiresAt", proofExpiryFromUpload] } },
+      [{ $set: { expiresAt: proofExpiryFromUpload } }]
+    );
     await cleanupOldOrders();
     await cleanupOldComplaints();
     setInterval(() => {
